@@ -1,0 +1,192 @@
+# tty
+
+A modern, keyboard-first terminal emulator written in Rust, powered by [`libghostty-vt`](https://crates.io/crates/libghostty-vt), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
+
+`tty` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, and overlays Ratatui-rendered text-mode popups for smart Tab completion and interactive command history.
+
+---
+
+## Features
+
+### Sticky Input Bar, Command Blocks & Current Directory Divider
+
+- **Sticky bottom input bar**: Type and edit commands in a dedicated UTF-8 single-line editor with readline-style shortcuts (`Ctrl+A`, `Ctrl+E`, `Ctrl+U`, `Ctrl+K`, `Ctrl+W`), clipboard paste (`Ctrl+V`), and `↑`/`↓` command history with draft preservation.
+- **Horizontal divider with live current directory**: A divider row between the output area and the input bar displays the shell's current working directory flush-right (tracked live via OSC 7 with `~` home-directory shortening).
+- **Alternating command blocks with centered headers**: Each executed command starts a new block with a horizontal rule, a centered command label, and subtly alternating background shades across scrollback so command boundaries are immediately scannable.
+- **Streaming output**: PTY output streams progressively with frame-budgeted draining and coalesced UI wakeups so fast or long-running commands stay responsive.
+
+![Command blocks, horizontal divider with current directory, and sticky input bar](docs/screenshots/overview-blocks.png)
+
+---
+
+### Error Output Highlighting
+
+`tty` captures each command's exit status via `OSC 133;D;<exit_code>` shell integration:
+
+- Whenever a command exits with a **non-zero exit code**, both its centered command header and all of its output text are rendered in red (`#F38BA8`), making failures immediately stand out in scrollback.
+- Subsequent commands that succeed (`exit code 0`) return to normal colors while earlier failed blocks remain highlighted in red.
+
+![Failed command header and output rendered in red](docs/screenshots/error-output.png)
+
+---
+
+### Smart Tab Completion (`Tab`)
+
+Press **`Tab`** in the input bar to complete commands (`PATH` executables and shell builtins) or filesystem paths relative to the active tab's current working directory:
+
+- **Unique match**: Completes immediately into the input bar.
+- **Multiple matches**: Opens a Ratatui-rendered text-mode listbox anchored above the input bar with rounded Unicode borders, match count (`Completions (i/N)`), and directory indicators (`/`).
+- **Navigation**:
+  - `↑` / `↓` (or `Shift+Tab` / `Tab`) — move selection
+  - `Enter` — insert the selected completion into the input bar (without submitting)
+  - `Esc` (or any edit) — close the popup with no selection
+
+![Smart Tab completion Ratatui listbox](docs/screenshots/tab-completion.png)
+
+---
+
+### Interactive Command History (`Ctrl+H`)
+
+Press **`Ctrl+H`** to open a Ratatui-rendered history listbox of past commands run in the current tab (newest first):
+
+- **Live scroll preview**: Selecting or moving between past commands with `↑` / `↓` immediately scrolls the terminal output area to show that command and its output.
+- **Paste without running**: Pressing `Enter` pastes the selected command into the input bar so you can inspect or edit it before pressing `Enter` to execute.
+- **Dismiss**: Pressing `Esc` (or `Ctrl+H` again) closes the history box without modifying the input bar.
+
+![Interactive Ctrl-H command history listbox](docs/screenshots/history-popup.png)
+
+---
+
+### Terminal Search (`Ctrl+F`)
+
+Press **`Ctrl+F`** from either the input bar or the terminal area to open a floating `Find:` search box at the top-right of the viewport:
+
+- **Live scrollback search**: Performs case-insensitive search across the active tab's full scrollback and screen as you type (or paste with `Ctrl+V`), showing a live match counter (`11/11`, or red `0/0` when unmatched).
+- **Match highlighting & navigation**: Highlights all visible matches in soft yellow and frames the active match in peach, automatically scrolling the viewport to keep the active match in view.
+  - `Enter` / `↓` — jump to next match
+  - `Shift+Enter` / `↑` — jump to previous match
+  - `Esc` / `Ctrl+F` — close the search box and clear highlights
+
+![Ctrl-F floating search box with highlighted matches](docs/screenshots/search-find.png)
+
+---
+
+### Running Command Indicator
+
+`tty` tracks shell execution state via OSC 133 (`133;C` / `133;D` / `133;A`) shell integration:
+
+- While a command is running, the input bar shows an animated dot spinner with `"Running..."` (or a pulsing caret if you start typing the next command).
+- The active tab in the tab bar displays a `•` running indicator next to its title.
+
+![Running command spinner and tab indicator](docs/screenshots/running-spinner.png)
+
+---
+
+### Multiple Tabs (`Ctrl+T`)
+
+- **Top tab bar**: Displays all open tabs, each titled with the **last component of its current directory** (e.g. `1: tty`, `2: src`), along with a running indicator (`•`), click-to-switch, per-tab close buttons (`×`), and a `+` button to open a new tab.
+- **Same-directory new tabs**: Pressing **`Ctrl+T`** (or clicking `+`) opens a new tab whose shell starts in the active tab's current working directory.
+- **Independent sessions**: Each tab maintains its own PTY, scrollback, command blocks, completion/history popup state, and working directory. Closing the last tab exits the window.
+
+![Multiple tabs with directory basename titles](docs/screenshots/multi-tab.png)
+
+---
+
+### Mouse Support & Resizable File Sidebar
+
+Hovering over paths in terminal output underlines clickable items and switches the cursor to a pointer. Click targets are routed through an extensible handler pipeline (`ClickTarget` / `ClickHandler` / `ClickRouter`):
+
+- **Clickable directories**: Clicking any directory (including `..`, relative paths, `~/`, or directories in earlier command blocks) runs `cd` into that directory in the active tab.
+- **Clickable text files with syntax highlighting**: Clicking any UTF-8 text file opens it in a right-hand sidebar with line numbers and `syntect` syntax highlighting (supporting 50+ languages by extension and shebang, showing the detected language and line count in the header). Scroll with the mouse wheel or keyboard (`↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`), and close with `×` or `Esc`.
+- **Clickable image files**: Clicking a raster image (PNG, JPEG, GIF, WebP, BMP, ICO — detected via magic header bytes) displays it centered and aspect-ratio fitted in the right-hand sidebar with its pixel dimensions (`W×H`) in the header.
+- **Resizable sidebar**: Drag the left edge of the sidebar (which highlights blue with a horizontal resize cursor) to resize it smoothly while preserving minimum widths for both the terminal and sidebar.
+
+![Clickable text file with syntax highlighting in the resizable right sidebar](docs/screenshots/sidebar-text.png)
+
+![Clickable image file displayed in the resizable right sidebar](docs/screenshots/sidebar-image.png)
+
+---
+
+### Right-Click File Context Menu
+
+Right-clicking any existing file path in terminal output (text, image, or binary, resolved relative to that command block's working directory) opens a floating context menu:
+
+- **Open file**: Opens text and image files in the right-hand preview sidebar (or launches the OS default app for non-previewable binary files).
+- **Open in default app**: Opens the file externally in the operating system's default associated application.
+- **Reveal in File Manager**: Reveals and selects the file in the system file manager (Windows Explorer, macOS Finder, or Linux file manager).
+- **Copy path**: Copies the clean native file path to the system clipboard.
+- **Mouse & keyboard navigation**: Hover and click any item with the mouse, or navigate with `↑` / `↓`, confirm with `Enter`, and dismiss with `Esc` or by clicking outside.
+
+![Right-click context menu on a file in terminal output](docs/screenshots/file-context-menu.png)
+
+---
+
+## Keyboard Shortcuts & Mouse Controls
+
+### Mouse & Sidebar
+| Control | Action |
+| --- | --- |
+| Click directory in output | `cd` into that directory in the active tab |
+| Click text file in output | Open syntax-highlighted preview in the right sidebar |
+| Click image in output | Display image preview in the right sidebar |
+| Right-click file in output | Open context menu (`Open file`, `Open in default app`, `Reveal in File Manager`, `Copy path`) |
+| `↑` `↓` / `Enter` / `Esc` (menu open) | Navigate, activate, or dismiss the right-click file context menu |
+| Drag sidebar left edge | Resize the right sidebar |
+| `Mouse Wheel` / `↑` `↓` `PgUp` `PgDn` `Home` `End` | Scroll text file in focused sidebar |
+| Click `×` or press `Esc` | Close the right sidebar |
+
+### Tabs
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+T` | Open a new tab in the current directory |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next / previous tab |
+| `Ctrl+1` … `Ctrl+9` | Jump directly to tab 1–9 |
+| `Ctrl+Shift+W` | Close the active tab |
+
+### Completion, History & Search
+| Shortcut | Action |
+| --- | --- |
+| `Tab` | Smart Tab completion (opens listbox on multiple matches) |
+| `Ctrl+H` | Open/toggle interactive command history listbox |
+| `Ctrl+F` | Open/close floating terminal search box |
+| `↑` / `↓` | Move selection in open popup, or jump to previous / next search match |
+| `Enter` / `Shift+Enter` | Accept popup selection, or jump to next / previous search match |
+| `Esc` | Dismiss popup or close search box |
+
+### Input Bar Editing
+| Shortcut | Action |
+| --- | --- |
+| `Enter` | Submit command to the active tab's shell |
+| `↑` / `↓` | Cycle previous / next command in input history |
+| `←` / `→`, `Home` / `End` | Move cursor |
+| `Ctrl+A` / `Ctrl+E` | Jump to start / end of line |
+| `Ctrl+U` / `Ctrl+K` | Clear before / after cursor |
+| `Ctrl+W` | Delete previous word |
+| `Ctrl+C` | Clear input bar if non-empty, otherwise send `SIGINT` (`^C`) to PTY |
+| `Ctrl+D` | Send `EOF` (`^D`) to PTY when input bar is empty |
+| `Ctrl+L` | Clear terminal screen (`^L`) |
+| `Ctrl+V` (or `Cmd+V` on macOS) | Paste from clipboard |
+
+---
+
+## Building & Running
+
+### Prerequisites
+- Rust toolchain (`cargo` / `rustc`)
+- `git` and `bash` (on Windows, Git Bash or MSYS2 `bash.exe` is detected automatically; set `TTY_SHELL` to override)
+- **Zig `0.15.2`** (required by `libghostty-vt-sys`): `build.rs` automatically downloads, SHA-256-verifies, and installs Zig `0.15.2` into `$CARGO_HOME` if `zig` is not already on `PATH`. *(Note: on a fresh machine without `zig`, Cargo runs dependency build scripts in parallel with `build.rs`; if the first `cargo build` fails before Zig finishes downloading, simply re-run `cargo build`.)*
+
+### Build & Run
+```bash
+cargo run
+```
+
+### Run Tests
+```bash
+cargo test
+```
+
+To regenerate the README screenshots in `docs/screenshots/`:
+```bash
+cargo test generate_readme_screenshots -- --ignored
+```

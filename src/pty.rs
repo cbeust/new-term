@@ -1,0 +1,320 @@
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use anyhow::Context;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Events emitted by the background PTY reader thread.
+pub enum PtyEvent {
+    Output(Vec<u8>),
+    Exited,
+}
+
+/// Locate a usable `bash` executable.
+///
+/// Respects `TTY_SHELL` when set. On Windows, prefers Git Bash / MSYS2 bash
+/// before falling back to `"bash"` so the broken WSL shim on `PATH` does not
+/// intercept launches.
+pub fn find_bash() -> PathBuf {
+    if let Ok(shell) = std::env::var("TTY_SHELL")
+        && !shell.trim().is_empty()
+    {
+        return PathBuf::from(shell);
+    }
+
+    #[cfg(windows)]
+    {
+        let candidates = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+        ];
+        for path in candidates {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+
+        if let Ok(output) = Command::new("git").arg("--exec-path").output()
+            && output.status.success()
+        {
+            let exec_path = String::from_utf8_lossy(&output.stdout);
+            let exec_dir = PathBuf::from(exec_path.trim());
+            if let Some(git_root) = exec_dir.parent().and_then(|p| p.parent()) {
+                let git_bash = git_root.join("bin").join("bash.exe");
+                if git_bash.is_file() {
+                    return git_bash;
+                }
+            }
+        }
+
+        PathBuf::from("bash")
+    }
+
+    #[cfg(not(windows))]
+    {
+        for path in ["/bin/bash", "/usr/bin/bash"] {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("bash")
+    }
+}
+
+/// Active pseudo-terminal session hosting an interactive `bash` child process.
+pub struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    writer: Rc<RefCell<Box<dyn Write + Send>>>,
+    rx: mpsc::Receiver<PtyEvent>,
+    pending: Arc<AtomicUsize>,
+    wake_pending: Arc<AtomicBool>,
+}
+
+impl PtySession {
+    /// Spawn an interactive `bash` session inside a new PTY of the given dimensions.
+    #[cfg(test)]
+    pub fn spawn(
+        cols: u16,
+        rows: u16,
+        cell_w_px: u16,
+        cell_h_px: u16,
+        on_event: impl FnMut() + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_in_dir(cols, rows, cell_w_px, cell_h_px, None, on_event)
+    }
+
+    /// Spawn an interactive `bash` session in the specified working directory (falling back
+    /// to the process's current directory when `cwd` is `None`).
+    pub fn spawn_in_dir(
+        cols: u16,
+        rows: u16,
+        cell_w_px: u16,
+        cell_h_px: u16,
+        cwd: Option<&std::path::Path>,
+        on_event: impl FnMut() + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: cell_w_px,
+                pixel_height: cell_h_px,
+            })
+            .context("failed to open PTY")?;
+
+        let bash_path = find_bash();
+        let mut cmd = CommandBuilder::new(&bash_path);
+        if is_bash_executable(&bash_path)
+            && let Some(rcfile) = write_bash_rcfile()
+        {
+            cmd.arg("--rcfile");
+            cmd.arg(rcfile.to_string_lossy().replace('\\', "/"));
+        }
+        cmd.arg("-i");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        if let Some(dir) = cwd {
+            cmd.cwd(dir);
+        } else if let Ok(dir) = std::env::current_dir() {
+            cmd.cwd(dir);
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .with_context(|| format!("failed to spawn {}", bash_path.display()))?;
+        let killer = child.clone_killer();
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("failed to clone PTY reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("failed to take PTY writer")?;
+
+        let (tx, rx) = mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let exited_sent = Arc::new(AtomicBool::new(false));
+        let on_event: Arc<Mutex<Box<dyn FnMut() + Send>>> =
+            Arc::new(Mutex::new(Box::new(on_event)));
+
+        let reader_tx = tx.clone();
+        let reader_pending = Arc::clone(&pending);
+        let reader_wake = Arc::clone(&wake_pending);
+        let reader_exited = Arc::clone(&exited_sent);
+        let reader_cb = Arc::clone(&on_event);
+
+        std::thread::Builder::new()
+            .name("pty-reader".to_owned())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            if !reader_exited.swap(true, Ordering::SeqCst) {
+                                queue_event(
+                                    &reader_tx,
+                                    PtyEvent::Exited,
+                                    &reader_pending,
+                                    &reader_wake,
+                                    &reader_cb,
+                                );
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            if !queue_event(
+                                &reader_tx,
+                                PtyEvent::Output(buf[..n].to_vec()),
+                                &reader_pending,
+                                &reader_wake,
+                                &reader_cb,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn PTY reader thread")?;
+
+        let waiter_pending = Arc::clone(&pending);
+        let waiter_wake = Arc::clone(&wake_pending);
+        let waiter_exited = Arc::clone(&exited_sent);
+        let waiter_cb = Arc::clone(&on_event);
+
+        std::thread::Builder::new()
+            .name("pty-waiter".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+                // Allow ConPTY a brief window to flush final output bytes before emitting Exited.
+                std::thread::sleep(Duration::from_millis(50));
+                if !waiter_exited.swap(true, Ordering::SeqCst) {
+                    queue_event(
+                        &tx,
+                        PtyEvent::Exited,
+                        &waiter_pending,
+                        &waiter_wake,
+                        &waiter_cb,
+                    );
+                }
+            })
+            .context("failed to spawn PTY waiter thread")?;
+
+        Ok(Self {
+            master: pair.master,
+            killer,
+            writer: Rc::new(RefCell::new(writer)),
+            rx,
+            pending,
+            wake_pending,
+        })
+    }
+
+    /// Return a shared handle to the PTY writer for synchronous VT response callbacks.
+    pub fn writer_handle(&self) -> Rc<RefCell<Box<dyn Write + Send>>> {
+        Rc::clone(&self.writer)
+    }
+
+    /// Write raw bytes to the PTY input stream.
+    pub fn write_all(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Ok(mut writer) = self.writer.try_borrow_mut() {
+            let _ = writer.write_all(data);
+            let _ = writer.flush();
+        }
+    }
+
+    /// Non-blocking poll for PTY output or exit events.
+    pub fn try_recv(&self) -> Result<PtyEvent, mpsc::TryRecvError> {
+        let res = self.rx.try_recv();
+        if res.is_ok() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        res
+    }
+
+    /// Release the in-flight wakeup token after a frame has painted, and return
+    /// `true` if unread PTY events are already waiting so the caller should
+    /// schedule another wakeup.
+    pub fn release_wake_and_should_rewake(&self) -> bool {
+        self.wake_pending.store(false, Ordering::SeqCst);
+        self.pending.load(Ordering::SeqCst) > 0 && !self.wake_pending.swap(true, Ordering::SeqCst)
+    }
+
+    /// Resize the underlying PTY to match the terminal grid and cell pixel size.
+    pub fn resize(&self, cols: u16, rows: u16, cell_w_px: u16, cell_h_px: u16) {
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: cell_w_px,
+            pixel_height: cell_h_px,
+        });
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        let _ = self.killer.kill();
+    }
+}
+
+fn queue_event(
+    tx: &mpsc::Sender<PtyEvent>,
+    ev: PtyEvent,
+    pending: &AtomicUsize,
+    wake_pending: &AtomicBool,
+    on_event: &Mutex<Box<dyn FnMut() + Send>>,
+) -> bool {
+    pending.fetch_add(1, Ordering::SeqCst);
+    if tx.send(ev).is_err() {
+        pending.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    if !wake_pending.swap(true, Ordering::SeqCst)
+        && let Ok(mut cb) = on_event.lock()
+    {
+        cb();
+    }
+    true
+}
+
+fn is_bash_executable(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+        })
+}
+
+fn write_bash_rcfile() -> Option<PathBuf> {
+    let rcfile = std::env::temp_dir().join("tty-bashrc.sh");
+    let contents = concat!(
+        "[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n",
+        "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+        "PS1=''\n",
+        "PS0=$'\\033]133;C\\007'\n",
+        "PROMPT_COMMAND='__tty_ec=$?; printf \"\\033]133;D;%d\\007\\033]7;file://%s%s\\007\\033]133;A\\007\" \"$__tty_ec\" \"${HOSTNAME:-localhost}\" \"$PWD\"'\n",
+        "bind 'set show-all-if-unmodified on' 2>/dev/null\n",
+    );
+    std::fs::write(&rcfile, contents.as_bytes()).ok()?;
+    Some(rcfile)
+}
