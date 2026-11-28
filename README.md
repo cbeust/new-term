@@ -2,7 +2,7 @@
 
 A modern, keyboard-first terminal emulator written in Rust, powered by [`libghostty-vt`](https://crates.io/crates/libghostty-vt), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
 
-`tty` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, and overlays Ratatui-rendered text-mode popups for smart Tab completion and interactive command history.
+`NewTerm` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, and overlays Ratatui-rendered text-mode popups for smart Tab completion and interactive command history.
 
 ---
 
