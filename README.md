@@ -1,4 +1,4 @@
-# tty
+# NewTerm
 
 A modern, keyboard-first terminal emulator written in Rust, powered by [`libghostty-vt`](https://crates.io/crates/libghostty-vt), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
 
