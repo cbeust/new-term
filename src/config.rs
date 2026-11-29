@@ -10,6 +10,14 @@ pub const FONT_SIZE_STEP: f32 = 1.0;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TabConfig {
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTabConfig {
+    pub cwd: PathBuf,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -37,26 +45,40 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Resolve saved tabs into valid working directories plus the clamped active tab index.
-    /// Falls back to a single tab in `fallback_cwd` when no tabs are saved.
-    pub fn resolved_tabs(&self, fallback_cwd: &Path) -> (Vec<PathBuf>, usize) {
+    /// Resolve saved tabs into valid working directories (plus optional custom titles)
+    /// and the clamped active tab index. Falls back to a single tab in `fallback_cwd`
+    /// when no tabs are saved.
+    pub fn resolved_tabs(&self, fallback_cwd: &Path) -> (Vec<ResolvedTabConfig>, usize) {
         if self.tabs.is_empty() {
-            return (vec![fallback_cwd.to_path_buf()], 0);
+            return (
+                vec![ResolvedTabConfig {
+                    cwd: fallback_cwd.to_path_buf(),
+                    title: None,
+                }],
+                0,
+            );
         }
-        let cwds: Vec<PathBuf> = self
+        let tabs: Vec<ResolvedTabConfig> = self
             .tabs
             .iter()
             .map(|t| {
                 let p = PathBuf::from(&t.cwd);
-                if p.is_dir() {
+                let cwd = if p.is_dir() {
                     p
                 } else {
                     fallback_cwd.to_path_buf()
-                }
+                };
+                let title = t
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                ResolvedTabConfig { cwd, title }
             })
             .collect();
-        let active = self.active_tab.min(cwds.len().saturating_sub(1));
-        (cwds, active)
+        let active = self.active_tab.min(tabs.len().saturating_sub(1));
+        (tabs, active)
     }
 }
 
@@ -123,7 +145,7 @@ mod tests {
         // Missing file falls back to default.
         assert_eq!(Config::load_from(&path), Config::default());
 
-        // Save and reload custom font size and tabs.
+        // Save and reload custom font size and tabs (including custom tab titles).
         let src_dir = std::env::current_dir().unwrap().join("src");
         let cfg = Config {
             font_size: 19.0,
@@ -133,9 +155,11 @@ mod tests {
                         .unwrap()
                         .to_string_lossy()
                         .into_owned(),
+                    title: None,
                 },
                 TabConfig {
                     cwd: src_dir.to_string_lossy().into_owned(),
+                    title: Some("Backend".to_owned()),
                 },
             ],
             active_tab: 1,
@@ -145,8 +169,20 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let fallback = std::env::current_dir().unwrap();
-        let (cwds, active) = loaded.resolved_tabs(&fallback);
-        assert_eq!(cwds, vec![fallback.clone(), src_dir]);
+        let (tabs, active) = loaded.resolved_tabs(&fallback);
+        assert_eq!(
+            tabs,
+            vec![
+                ResolvedTabConfig {
+                    cwd: fallback.clone(),
+                    title: None,
+                },
+                ResolvedTabConfig {
+                    cwd: src_dir,
+                    title: Some("Backend".to_owned()),
+                },
+            ]
+        );
         assert_eq!(active, 1);
 
         // Missing directory in saved tab falls back cleanly and clamps active_tab.
@@ -154,11 +190,18 @@ mod tests {
             font_size: 15.0,
             tabs: vec![TabConfig {
                 cwd: "/nonexistent/path/for/newterm/test".to_owned(),
+                title: Some("   ".to_owned()),
             }],
             active_tab: 5,
         };
-        let (stale_cwds, stale_active) = stale.resolved_tabs(&fallback);
-        assert_eq!(stale_cwds, vec![fallback]);
+        let (stale_tabs, stale_active) = stale.resolved_tabs(&fallback);
+        assert_eq!(
+            stale_tabs,
+            vec![ResolvedTabConfig {
+                cwd: fallback,
+                title: None,
+            }]
+        );
         assert_eq!(stale_active, 0);
 
         // Out-of-range values in JSON are clamped on load.

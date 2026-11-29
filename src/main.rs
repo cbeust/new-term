@@ -62,15 +62,18 @@ const BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x45, 0x47, 0x5A);
 fn main() -> anyhow::Result<()> {
     let initial_config = config::Config::load();
     let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let (initial_cwds, initial_active) = initial_config.resolved_tabs(&fallback_cwd);
-    let active_cwd = initial_cwds[initial_active].clone();
+    let (initial_tabs, initial_active) = initial_config.resolved_tabs(&fallback_cwd);
+    let active_tab = initial_tabs[initial_active].clone();
 
     let mut app = Application::new(move |cx| {
         let cfg = initial_config.clone();
-        let active_cwd = active_cwd.clone();
+        let active_tab = active_tab.clone();
         VStack::new(cx, |cx| {
-            let initial_prompt = input_bar::format_prompt_from_path(&active_cwd);
-            let initial_tab_title = dir_basename(&active_cwd);
+            let initial_prompt = input_bar::format_prompt_from_path(&active_tab.cwd);
+            let initial_tab_title = active_tab
+                .title
+                .clone()
+                .unwrap_or_else(|| dir_basename(&active_tab.cwd));
             let tab_bar_entity = tab_bar::TabBarView::new(cx, initial_tab_title).entity();
 
             let mut output_entity = Entity::root();
@@ -158,6 +161,9 @@ pub(crate) enum TerminalEvent {
     PrevTab,
     CloseTab(usize),
     CloseActiveTab,
+    OpenTabMenu { tab_idx: usize, anchor_x: f32 },
+    RenameTab { tab_idx: usize, name: Option<String> },
+    CancelTabRename,
     SetTabBarEntity(Entity),
     SetSidebarEntity(Entity),
     SetDividerEntity(Entity),
@@ -495,6 +501,7 @@ struct TerminalTab {
     last_title: String,
     last_pwd: String,
     initial_cwd: PathBuf,
+    custom_title: Option<String>,
     readline_dirty: bool,
     awaiting_tab_sync: bool,
     last_tab_state: Option<(String, usize)>,
@@ -512,7 +519,13 @@ impl Drop for TerminalTab {
 }
 
 impl TerminalTab {
-    fn new(id: usize, cols: u16, rows: u16, initial_cwd: PathBuf) -> anyhow::Result<Self> {
+    fn new(
+        id: usize,
+        cols: u16,
+        rows: u16,
+        initial_cwd: PathBuf,
+        custom_title: Option<String>,
+    ) -> anyhow::Result<Self> {
         let mut terminal = Terminal::new(TerminalOptions {
             cols,
             rows,
@@ -529,6 +542,7 @@ impl TerminalTab {
             last_title: String::new(),
             last_pwd: String::new(),
             initial_cwd,
+            custom_title,
             readline_dirty: false,
             awaiting_tab_sync: false,
             last_tab_state: None,
@@ -619,6 +633,11 @@ impl TerminalTab {
     }
 
     fn tab_title(&self) -> String {
+        if let Some(title) = self.custom_title.as_deref()
+            && !title.trim().is_empty()
+        {
+            return title.to_owned();
+        }
         dir_basename(&self.current_cwd())
     }
 }
@@ -661,6 +680,7 @@ struct TerminalCore {
     click_router: click_action::ClickRouter,
     hovered_link: Option<HoveredLink>,
     file_menu: Option<file_menu::FileContextMenu>,
+    tab_menu: Option<tab_bar::TabContextMenu>,
     search: search::SearchState,
     self_entity: Option<Entity>,
     ui_proxy: Option<ContextProxy>,
@@ -698,12 +718,18 @@ impl TerminalCore {
 
     fn new_with_config(cfg: config::Config, persist_config: bool) -> anyhow::Result<Self> {
         let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (cwds, active_tab) = cfg.resolved_tabs(&fallback_cwd);
+        let (resolved_tabs, active_tab) = cfg.resolved_tabs(&fallback_cwd);
         let font_size = config::clamp_font_size(cfg.font_size);
 
-        let mut tabs = Vec::with_capacity(cwds.len());
-        for (id, cwd) in cwds.into_iter().enumerate() {
-            tabs.push(TerminalTab::new(id, DEFAULT_COLS, DEFAULT_ROWS, cwd)?);
+        let mut tabs = Vec::with_capacity(resolved_tabs.len());
+        for (id, tab_cfg) in resolved_tabs.into_iter().enumerate() {
+            tabs.push(TerminalTab::new(
+                id,
+                DEFAULT_COLS,
+                DEFAULT_ROWS,
+                tab_cfg.cwd,
+                tab_cfg.title,
+            )?);
         }
         let next_tab_id = tabs.len();
 
@@ -726,6 +752,7 @@ impl TerminalCore {
             click_router: click_action::ClickRouter::with_defaults(),
             hovered_link: None,
             file_menu: None,
+            tab_menu: None,
             search: search::SearchState::default(),
             self_entity: None,
             ui_proxy: None,
@@ -756,6 +783,7 @@ impl TerminalCore {
                 .iter()
                 .map(|tab| config::TabConfig {
                     cwd: tab.current_cwd().to_string_lossy().into_owned(),
+                    title: tab.custom_title.clone(),
                 })
                 .collect(),
             active_tab: self.active_tab.min(self.tabs.len().saturating_sub(1)),
@@ -1023,6 +1051,45 @@ impl TerminalCore {
         }
     }
 
+    fn close_tab_menu(&mut self, cx: &mut EventContext, restore_input_focus: bool) {
+        if self.tab_menu.take().is_some() {
+            cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
+            cx.needs_redraw();
+        }
+        if restore_input_focus && let Some(input_entity) = self.input_entity {
+            cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+        }
+    }
+
+    fn begin_tab_rename(&mut self, cx: &mut EventContext, tab_idx: usize) {
+        self.close_tab_menu(cx, false);
+        if let Some(tab) = self.tabs.get(tab_idx)
+            && let Some(tab_bar_entity) = self.tab_bar_entity
+        {
+            cx.emit_to(
+                tab_bar_entity,
+                tab_bar::TabBarEvent::BeginRename {
+                    tab_idx,
+                    current_title: tab.tab_title(),
+                },
+            );
+        }
+    }
+
+    fn rename_tab(&mut self, cx: &mut EventContext, tab_idx: usize, name: Option<String>) {
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.custom_title = name.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+            self.save_session_config();
+            self.sync_tab_bar(cx);
+        }
+        if let Some(input_entity) = self.input_entity {
+            cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+        }
+    }
+
     fn execute_file_menu_item(
         &mut self,
         cx: &mut EventContext,
@@ -1057,6 +1124,7 @@ impl TerminalCore {
         let is_open = popup.is_some();
         if is_open {
             self.close_file_menu(cx, false);
+            self.close_tab_menu(cx, false);
         }
         self.active_mut().active_popup = popup;
         if let Some(input_entity) = self.input_entity {
@@ -1080,6 +1148,7 @@ impl TerminalCore {
     fn set_search_open(&mut self, cx: &mut EventContext, open: bool) {
         if open {
             self.close_file_menu(cx, false);
+            self.close_tab_menu(cx, false);
             self.set_active_popup(cx, None);
             let active_idx = self.active_tab;
             let matched_y = self.search.open(&self.tabs[active_idx].terminal);
@@ -1294,11 +1363,12 @@ impl TerminalCore {
     }
 
     fn open_new_tab(&mut self, cx: &mut EventContext) {
+        self.close_tab_menu(cx, false);
         let cwd = self.active().current_cwd();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
 
-        let mut tab = match TerminalTab::new(tab_id, self.cols, self.rows, cwd) {
+        let mut tab = match TerminalTab::new(tab_id, self.cols, self.rows, cwd, None) {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("failed to create new terminal tab: {err:#}");
@@ -1326,6 +1396,7 @@ impl TerminalCore {
     }
 
     fn select_tab(&mut self, cx: &mut EventContext, idx: usize) {
+        self.close_tab_menu(cx, false);
         if idx < self.tabs.len() && idx != self.active_tab {
             self.active_tab = idx;
             self.sync_ui_for_active_tab(cx);
@@ -1333,6 +1404,7 @@ impl TerminalCore {
     }
 
     fn close_tab(&mut self, cx: &mut EventContext, idx: usize) -> bool {
+        self.close_tab_menu(cx, false);
         if idx >= self.tabs.len() {
             return false;
         }
@@ -1383,6 +1455,11 @@ impl TerminalView {
                         let mut core = view.core.borrow_mut();
                         if core.file_menu.is_some() {
                             core.close_file_menu(cx, true);
+                            meta.consume();
+                            return;
+                        }
+                        if core.tab_menu.is_some() {
+                            core.close_tab_menu(cx, true);
                             meta.consume();
                             return;
                         }
@@ -1805,6 +1882,30 @@ impl View for TerminalView {
                     cx.emit(WindowEvent::WindowClose);
                 }
             }
+            TerminalEvent::OpenTabMenu { tab_idx, anchor_x } => {
+                let mut core = self.core.borrow_mut();
+                if *tab_idx < core.tabs.len() {
+                    core.close_file_menu(cx, false);
+                    core.set_active_popup(cx, None);
+                    core.hovered_link = None;
+                    core.tab_menu = Some(tab_bar::TabContextMenu::new(*tab_idx, *anchor_x));
+                    core.focused = true;
+                    drop(core);
+                    cx.focus();
+                    cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
+                    cx.needs_redraw();
+                }
+            }
+            TerminalEvent::RenameTab { tab_idx, name } => {
+                self.core
+                    .borrow_mut()
+                    .rename_tab(cx, *tab_idx, name.clone());
+            }
+            TerminalEvent::CancelTabRename => {
+                if let Some(input_entity) = self.core.borrow().input_entity {
+                    cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+                }
+            }
             TerminalEvent::SetTabBarEntity(entity) => {
                 let mut core = self.core.borrow_mut();
                 core.tab_bar_entity = Some(*entity);
@@ -1846,6 +1947,7 @@ impl View for TerminalView {
                     cx.release();
                 }
                 core.close_file_menu(cx, false);
+                core.close_tab_menu(cx, false);
                 cx.needs_redraw();
             }
             WindowEvent::MouseMove(mx, my) => {
@@ -1864,6 +1966,19 @@ impl View for TerminalView {
                     return;
                 }
                 let core_ref = &mut *core;
+                if let Some(menu) = core_ref.tab_menu.as_mut() {
+                    let new_hovered = menu.is_rename_at(bounds, scale, &core_ref.ui_font, *mx, *my);
+                    if menu.hovered != new_hovered {
+                        menu.hovered = new_hovered;
+                        cx.emit(WindowEvent::SetCursor(if new_hovered {
+                            CursorIcon::Hand
+                        } else {
+                            CursorIcon::Default
+                        }));
+                        cx.needs_redraw();
+                    }
+                    return;
+                }
                 if let Some(menu) = core_ref.file_menu.as_mut() {
                     let new_hovered = menu.item_at(bounds, scale, &core_ref.ui_font, *mx, *my);
                     if menu.hovered != new_hovered {
@@ -1891,6 +2006,14 @@ impl View for TerminalView {
             }
             WindowEvent::MouseOut => {
                 let mut core = self.core.borrow_mut();
+                if let Some(menu) = core.tab_menu.as_mut() {
+                    if menu.hovered {
+                        menu.hovered = false;
+                        cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
+                        cx.needs_redraw();
+                    }
+                    return;
+                }
                 if let Some(menu) = core.file_menu.as_mut() {
                     if menu.hovered.take().is_some() {
                         cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
@@ -1911,6 +2034,7 @@ impl View for TerminalView {
 
                 if *button == MouseButton::Right {
                     let mut core = self.core.borrow_mut();
+                    core.close_tab_menu(cx, false);
                     if let Some((row, resolved)) = core.resolve_file_at_cursor(bounds, scale, mx, my)
                     {
                         core.set_active_popup(cx, None);
@@ -1942,6 +2066,18 @@ impl View for TerminalView {
 
                 if *button == MouseButton::Left {
                     let mut core = self.core.borrow_mut();
+                    if let Some(menu) = core.tab_menu.as_ref() {
+                        if menu.is_rename_at(bounds, scale, &core.ui_font, mx, my) {
+                            let tab_idx = menu.tab_idx;
+                            core.begin_tab_rename(cx, tab_idx);
+                            return;
+                        }
+                        if menu.contains_point(bounds, scale, &core.ui_font, mx, my) {
+                            return;
+                        }
+                        core.close_tab_menu(cx, true);
+                        return;
+                    }
                     if let Some(menu) = core.file_menu.as_ref() {
                         if let Some(idx) = menu.item_at(bounds, scale, &core.ui_font, mx, my) {
                             let menu = core.file_menu.take().unwrap();
@@ -1987,7 +2123,7 @@ impl View for TerminalView {
                     let mx = cx.mouse().cursor_x;
                     let my = cx.mouse().cursor_y;
                     let mut core = self.core.borrow_mut();
-                    if core.file_menu.is_some() {
+                    if core.file_menu.is_some() || core.tab_menu.is_some() {
                         return;
                     }
                     core.hovered_link = None;
@@ -2007,7 +2143,7 @@ impl View for TerminalView {
                     let mx = cx.mouse().cursor_x;
                     let my = cx.mouse().cursor_y;
                     let mut core = self.core.borrow_mut();
-                    if core.file_menu.is_some() {
+                    if core.file_menu.is_some() || core.tab_menu.is_some() {
                         return;
                     }
                     core.hovered_link = None;
@@ -2071,6 +2207,7 @@ impl View for TerminalView {
                     }
                     let mut core = self.core.borrow_mut();
                     core.close_file_menu(cx, false);
+                    core.close_tab_menu(cx, false);
                     if core.hovered_link.take().is_some() {
                         cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
                     }
@@ -2083,6 +2220,24 @@ impl View for TerminalView {
             WindowEvent::KeyDown(code, _key) => {
                 {
                     let mut core = self.core.borrow_mut();
+                    if core.tab_menu.is_some() {
+                        match code {
+                            Code::Escape => core.close_tab_menu(cx, true),
+                            Code::ArrowDown | Code::ArrowUp => {
+                                if let Some(menu) = core.tab_menu.as_mut() {
+                                    menu.hovered = true;
+                                }
+                                cx.needs_redraw();
+                            }
+                            Code::Enter | Code::NumpadEnter => {
+                                if let Some(tab_idx) = core.tab_menu.as_ref().map(|m| m.tab_idx) {
+                                    core.begin_tab_rename(cx, tab_idx);
+                                }
+                            }
+                            _ => core.close_tab_menu(cx, true),
+                        }
+                        return;
+                    }
                     if core.file_menu.is_some() {
                         match code {
                             Code::Escape => core.close_file_menu(cx, true),
@@ -2753,6 +2908,10 @@ impl TerminalCore {
         }
 
         if let Some(menu) = &core_ref.file_menu {
+            menu.draw(canvas, bounds, scale, &core_ref.ui_font);
+        }
+
+        if let Some(menu) = &core_ref.tab_menu {
             menu.draw(canvas, bounds, scale, &core_ref.ui_font);
         }
 
@@ -3775,7 +3934,7 @@ mod tests {
         let sub_dir = std::env::current_dir().unwrap().join("src");
         assert!(sub_dir.is_dir());
 
-        let mut tab = TerminalTab::new(1, 80, 24, sub_dir.clone()).unwrap();
+        let mut tab = TerminalTab::new(1, 80, 24, sub_dir.clone(), None).unwrap();
         assert_eq!(tab.current_cwd(), sub_dir);
         assert_eq!(tab.tab_title(), "src");
 
@@ -3827,18 +3986,21 @@ mod tests {
             tabs: vec![
                 config::TabConfig {
                     cwd: root_dir.to_string_lossy().into_owned(),
+                    title: None,
                 },
                 config::TabConfig {
                     cwd: src_dir.to_string_lossy().into_owned(),
+                    title: Some("Backend".to_string()),
                 },
                 config::TabConfig {
                     cwd: docs_dir.to_string_lossy().into_owned(),
+                    title: Some("Docs".to_string()),
                 },
             ],
             active_tab: 2,
         };
 
-        let core = TerminalCore::new_with_config(saved.clone(), false).unwrap();
+        let mut core = TerminalCore::new_with_config(saved.clone(), false).unwrap();
         assert_eq!(core.tabs.len(), 3);
         assert_eq!(core.active_tab, 2);
         assert_eq!(core.base_font_size, 17.0);
@@ -3846,11 +4008,16 @@ mod tests {
         assert_eq!(core.tabs[1].current_cwd(), src_dir);
         assert_eq!(core.tabs[2].current_cwd(), docs_dir);
         assert_eq!(core.tabs[0].tab_title(), dir_basename(&root_dir));
-        assert_eq!(core.tabs[1].tab_title(), "src");
-        assert_eq!(core.tabs[2].tab_title(), "docs");
+        assert_eq!(core.tabs[1].tab_title(), "Backend");
+        assert_eq!(core.tabs[2].tab_title(), "Docs");
 
         let snap = core.snapshot_config();
         assert_eq!(snap, saved);
+
+        // Clearing a custom title resets back to the directory basename.
+        core.tabs[1].custom_title = None;
+        assert_eq!(core.tabs[1].tab_title(), "src");
+        assert_eq!(core.snapshot_config().tabs[1].title, None);
     }
 
     #[test]
@@ -4166,7 +4333,7 @@ mod tests {
 
         // 5. Multiple tabs (Ctrl-T -> new tab in same directory, then cd src)
         let sub_cwd = core.active().current_cwd();
-        let mut tab2 = TerminalTab::new(1, core.cols, core.rows, sub_cwd.clone()).unwrap();
+        let mut tab2 = TerminalTab::new(1, core.cols, core.rows, sub_cwd.clone(), None).unwrap();
         let pty2 = PtySession::spawn_in_dir(core.cols, core.rows, 9, 18, Some(&sub_cwd), || {})
             .unwrap();
         let writer2 = pty2.writer_handle();
@@ -4254,7 +4421,7 @@ mod tests {
         let pics_dir = PathBuf::from(&home_dir).join("rust").join("eighty").join("pics");
         let prince_png = pics_dir.join("prince-ega.png");
         if prince_png.is_file() {
-            let mut tab3 = TerminalTab::new(2, core.cols, core.rows, pics_dir.clone()).unwrap();
+            let mut tab3 = TerminalTab::new(2, core.cols, core.rows, pics_dir.clone(), None).unwrap();
             let pty3 =
                 PtySession::spawn_in_dir(core.cols, core.rows, 9, 18, Some(&pics_dir), || {})
                     .unwrap();
@@ -4302,9 +4469,82 @@ mod tests {
             core.hovered_link = None;
         }
 
+        // 8. Cropped tab title area with right-click Rename context menu
+        render_tab_rename_screenshot(&out_dir);
+
         for tab in &core.tabs {
             tab.write_pty(b"exit\r");
         }
+    }
+
+    fn render_tab_rename_screenshot(out_dir: &std::path::Path) {
+        let width: i32 = 620;
+        let height: i32 = 84;
+        let scale: f32 = 1.0;
+        let tab_h = 28.0 * scale;
+
+        let mut surface = vg::surfaces::raster_n32_premul((width, height))
+            .expect("create Skia raster surface");
+        let canvas = surface.canvas();
+
+        // Fill terminal area below the tab bar with the standard Catppuccin Mocha background.
+        let mut bg_paint = vg::Paint::default();
+        bg_paint.set_style(vg::PaintStyle::Fill);
+        bg_paint.set_color(vg::Color::from_rgb(
+            EVEN_BLOCK_BG.r,
+            EVEN_BLOCK_BG.g,
+            EVEN_BLOCK_BG.b,
+        ));
+        canvas.draw_rect(
+            vg::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
+            &bg_paint,
+        );
+
+        let tabs = vec![
+            tab_bar::TabSummary {
+                title: "Backend".to_string(),
+                running: false,
+            },
+            tab_bar::TabSummary {
+                title: "src".to_string(),
+                running: false,
+            },
+            tab_bar::TabSummary {
+                title: "docs".to_string(),
+                running: false,
+            },
+        ];
+        let tab_bar = tab_bar::TabBarView::new_for_render(tabs, 1);
+        tab_bar.draw_into(
+            canvas,
+            BoundingBox::from_min_max(0.0, 0.0, width as f32, tab_h),
+            scale,
+        );
+
+        let ui_font = fonts::UiFont::load();
+        let mut menu = tab_bar::TabContextMenu::new(1, 224.0);
+        menu.hovered = true;
+        menu.draw(
+            canvas,
+            BoundingBox::from_min_max(0.0, tab_h, width as f32, height as f32),
+            scale,
+            &ui_font,
+        );
+
+        let img = surface.image_snapshot();
+        let data = img
+            .encode(None, vg::EncodedImageFormat::PNG, None)
+            .expect("encode PNG");
+        std::fs::write(out_dir.join("tab-rename-menu.png"), data.as_bytes())
+            .expect("write PNG");
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_tab_rename_screenshot() {
+        let out_dir = PathBuf::from("docs").join("screenshots");
+        std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
+        render_tab_rename_screenshot(&out_dir);
     }
 
     #[test]

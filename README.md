@@ -84,11 +84,15 @@ Press **`Ctrl+F`** from either the input bar or the terminal area to open a floa
 
 ### Multiple Tabs (`Ctrl+T`)
 
-- **Top tab bar**: Displays all open tabs, each titled with the **last component of its current directory** (e.g. `1: tty`, `2: src`), along with a running indicator (`•`), click-to-switch, per-tab close buttons (`×`), and a `+` button to open a new tab.
+- **Top tab bar**: Displays all open tabs, each titled with its **custom name** or the **last component of its current directory** (e.g. `1: Backend`, `2: src`), along with a running indicator (`•`), click-to-switch, per-tab close buttons (`×`), and a `+` button to open a new tab.
 - **Same-directory new tabs**: Pressing **`Ctrl+T`** (or clicking `+`) opens a new tab whose shell starts in the active tab's current working directory.
+- **Right-click to rename tabs**: Right-clicking any tab title opens a context menu with **Rename**, letting you edit the tab's name inline (`Enter` or clicking outside commits, `Esc` cancels, clearing the name resets back to the directory basename).
+- **Session persistence**: Open tabs, their working directories, active tab, and any custom tab names are saved in `config.json` and restored automatically on startup.
 - **Independent sessions**: Each tab maintains its own PTY, scrollback, command blocks, completion/history popup state, and working directory. Closing the last tab exits the window.
 
 ![Multiple tabs with directory basename titles](docs/screenshots/multi-tab.png)
+
+![Right-click context menu on a tab title to rename it](docs/screenshots/tab-rename-menu.png)
 
 ---
 
@@ -151,6 +155,7 @@ Font size changes apply across the terminal output, input bar, and right sidebar
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next / previous tab |
 | `Ctrl+1` … `Ctrl+9` | Jump directly to tab 1–9 |
 | `Ctrl+Shift+W` | Close the active tab |
+| Right-click tab title | Open context menu with **Rename** to edit the tab name inline (persisted in `config.json`) |
 
 ### Completion, History & Search
 | Shortcut | Action |
