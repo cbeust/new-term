@@ -65,7 +65,7 @@ fn main() -> anyhow::Result<()> {
     let (initial_cwds, initial_active) = initial_config.resolved_tabs(&fallback_cwd);
     let active_cwd = initial_cwds[initial_active].clone();
 
-    Application::new(move |cx| {
+    let mut app = Application::new(move |cx| {
         let cfg = initial_config.clone();
         let active_cwd = active_cwd.clone();
         VStack::new(cx, |cx| {
@@ -100,9 +100,36 @@ fn main() -> anyhow::Result<()> {
         .background_color(Color::rgb(0x1E, 0x1E, 0x2E));
     })
     .title("NewTerm — bash")
-    .inner_size((920, 560))
-    .run()
-    .map_err(|err| anyhow::anyhow!("vizia application failed: {err}"))
+    .inner_size((920, 560));
+
+    if let Some((w, h, rgba)) = load_window_icon() {
+        app = app.icon(w, h, rgba);
+    }
+
+    app.run()
+        .map_err(|err| anyhow::anyhow!("vizia application failed: {err}"))
+}
+
+fn load_window_icon() -> Option<(u32, u32, Vec<u8>)> {
+    let data = vg::Data::new_copy(include_bytes!("../assets/icon.png"));
+    let image = vg::Image::from_encoded(data)?;
+    let w = image.width();
+    let h = image.height();
+    let info = vg::ImageInfo::new(
+        (w, h),
+        vg::ColorType::RGBA8888,
+        vg::AlphaType::Unpremul,
+        None,
+    );
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    let ok = image.read_pixels(
+        &info,
+        &mut pixels,
+        (w as usize) * 4,
+        (0, 0),
+        vg::image::CachingHint::Disallow,
+    );
+    ok.then_some((w as u32, h as u32, pixels))
 }
 
 pub(crate) enum TerminalEvent {
@@ -3824,6 +3851,18 @@ mod tests {
 
         let snap = core.snapshot_config();
         assert_eq!(snap, saved);
+    }
+
+    #[test]
+    fn load_window_icon_decodes_embedded_png() {
+        let (w, h, rgba) = load_window_icon().expect("embedded icon.png should decode");
+        assert_eq!(w, 512);
+        assert_eq!(h, 512);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Corner pixel should be transparent and center pixel opaque.
+        assert_eq!(rgba[3], 0, "top-left corner should be transparent");
+        let center_alpha = rgba[((256 * 512 + 256) * 4 + 3) as usize];
+        assert_eq!(center_alpha, 255, "center pixel should be opaque");
     }
 
     #[test]

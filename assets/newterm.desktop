@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NewTerm
+Comment=Modern keyboard-first terminal emulator
+Exec=NewTerm
+Icon=newterm
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=NewTerm
