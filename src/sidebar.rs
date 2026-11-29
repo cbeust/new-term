@@ -9,6 +9,7 @@ use vizia::prelude::*;
 use vizia::vg;
 
 use crate::click_action::SidebarKind;
+use crate::config;
 use crate::fonts::MonoFonts;
 
 /// Maximum bytes loaded into the text sidebar preview to keep huge files snappy.
@@ -43,6 +44,7 @@ struct StyledSpan {
 
 pub(crate) enum SidebarEvent {
     OpenFile { path: PathBuf, kind: SidebarKind },
+    SetFontSize(f32),
     Close,
 }
 
@@ -78,7 +80,7 @@ pub struct FileSidebarView {
 }
 
 impl FileSidebarView {
-    pub fn new(cx: &mut Context) -> Handle<'_, Self> {
+    pub fn new(cx: &mut Context, font_size: f32) -> Handle<'_, Self> {
         let display = Signal::new(Display::None);
         let width = Signal::new(Percentage(40.0));
         Self {
@@ -95,7 +97,7 @@ impl FileSidebarView {
             drag_start_x: 0.0,
             drag_start_width: 0.0,
             fonts: MonoFonts::load(),
-            base_font_size: 13.5,
+            base_font_size: sidebar_font_size(font_size),
         }
         .build(cx, |_| {})
         .display(display)
@@ -171,6 +173,10 @@ impl FileSidebarView {
     }
 }
 
+fn sidebar_font_size(terminal_font_size: f32) -> f32 {
+    (config::clamp_font_size(terminal_font_size) - 1.5).max(config::MIN_FONT_SIZE)
+}
+
 fn clamp_sidebar_width(desired_w: f32, total_window_w: f32) -> f32 {
     let max_w = (total_window_w - MIN_TERMINAL_WIDTH).max(MIN_SIDEBAR_WIDTH);
     desired_w.clamp(MIN_SIDEBAR_WIDTH, max_w)
@@ -187,6 +193,10 @@ impl View for FileSidebarView {
                 self.load_file(path, *kind);
                 self.display.set(Display::Flex);
                 cx.needs_relayout();
+                cx.needs_redraw();
+            }
+            SidebarEvent::SetFontSize(size) => {
+                self.base_font_size = sidebar_font_size(*size);
                 cx.needs_redraw();
             }
             SidebarEvent::Close => {

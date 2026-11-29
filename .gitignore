@@ -1,0 +1,15 @@
+/target
+
+# JetBrains IDEs: ignore all .idea files except shared project configuration
+/.idea/*
+!/.idea/*.iml
+!/.idea/modules.xml
+!/.idea/vcs.xml
+!/.idea/misc.xml
+!/.idea/encodings.xml
+!/.idea/compiler.xml
+!/.idea/externalDependencies.xml
+!/.idea/codeStyles/
+!/.idea/inspectionProfiles/
+!/.idea/runConfigurations/
+!/.idea/scopes/

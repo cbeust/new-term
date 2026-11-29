@@ -1,5 +1,6 @@
 mod click_action;
 mod completion;
+mod config;
 mod file_menu;
 mod fonts;
 mod input;
@@ -59,19 +60,24 @@ const SELECTION_BG: RgbColor = RgbColor {
 const BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x45, 0x47, 0x5A);
 
 fn main() -> anyhow::Result<()> {
-    Application::new(|cx| {
+    let initial_config = config::Config::load();
+    let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (initial_cwds, initial_active) = initial_config.resolved_tabs(&fallback_cwd);
+    let active_cwd = initial_cwds[initial_active].clone();
+
+    Application::new(move |cx| {
+        let cfg = initial_config.clone();
+        let active_cwd = active_cwd.clone();
         VStack::new(cx, |cx| {
-            let initial_prompt = input_bar::initial_prompt();
-            let initial_tab_title = dir_basename(
-                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            );
+            let initial_prompt = input_bar::format_prompt_from_path(&active_cwd);
+            let initial_tab_title = dir_basename(&active_cwd);
             let tab_bar_entity = tab_bar::TabBarView::new(cx, initial_tab_title).entity();
 
             let mut output_entity = Entity::root();
             let mut sidebar_entity = Entity::root();
             HStack::new(cx, |cx| {
-                output_entity = TerminalView::new(cx).entity();
-                sidebar_entity = sidebar::FileSidebarView::new(cx).entity();
+                output_entity = TerminalView::new(cx, cfg.clone()).entity();
+                sidebar_entity = sidebar::FileSidebarView::new(cx, cfg.font_size).entity();
             })
             .width(Stretch(1.0))
             .height(Stretch(1.0));
@@ -85,14 +91,15 @@ fn main() -> anyhow::Result<()> {
             let divider_entity =
                 input_bar::PromptDividerView::new(cx, initial_prompt).entity();
             cx.emit_to(output_entity, TerminalEvent::SetDividerEntity(divider_entity));
-            let input_entity = input_bar::TerminalInputView::new(cx, output_entity).entity();
+            let input_entity =
+                input_bar::TerminalInputView::new(cx, output_entity, cfg.font_size).entity();
             cx.emit_to(output_entity, TerminalEvent::SetInputEntity(input_entity));
         })
         .width(Stretch(1.0))
         .height(Stretch(1.0))
         .background_color(Color::rgb(0x1E, 0x1E, 0x2E));
     })
-    .title("tty — bash")
+    .title("NewTerm — bash")
     .inner_size((920, 560))
     .run()
     .map_err(|err| anyhow::anyhow!("vizia application failed: {err}"))
@@ -116,6 +123,8 @@ pub(crate) enum TerminalEvent {
     SearchBackspace,
     SearchNext,
     SearchPrev,
+    AdjustFontSize(f32),
+    ResetFontSize,
     NewTab,
     SelectTab(usize),
     NextTab,
@@ -640,19 +649,44 @@ struct TerminalCore {
     run_buf: String,
     fonts: MonoFonts,
     ui_font: fonts::UiFont,
+    config: config::Config,
+    persist_config: bool,
     base_font_size: f32,
     focused: bool,
 }
 
+impl Drop for TerminalCore {
+    fn drop(&mut self) {
+        if self.persist_config && !self.tabs.is_empty() {
+            self.save_session_config();
+        }
+    }
+}
+
 impl TerminalCore {
+    #[cfg(test)]
     fn new() -> anyhow::Result<Self> {
-        let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let first_tab = TerminalTab::new(0, DEFAULT_COLS, DEFAULT_ROWS, initial_cwd)?;
+        Self::new_with_config(config::Config::default(), false)
+    }
+
+    fn new_with_config(cfg: config::Config, persist_config: bool) -> anyhow::Result<Self> {
+        let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (cwds, active_tab) = cfg.resolved_tabs(&fallback_cwd);
+        let font_size = config::clamp_font_size(cfg.font_size);
+
+        let mut tabs = Vec::with_capacity(cwds.len());
+        for (id, cwd) in cwds.into_iter().enumerate() {
+            tabs.push(TerminalTab::new(id, DEFAULT_COLS, DEFAULT_ROWS, cwd)?);
+        }
+        let next_tab_id = tabs.len();
+
+        let mut normalized_cfg = cfg;
+        normalized_cfg.font_size = font_size;
 
         Ok(Self {
-            tabs: vec![first_tab],
-            active_tab: 0,
-            next_tab_id: 1,
+            tabs,
+            active_tab,
+            next_tab_id,
             render_state: RenderState::new()?,
             row_iter: RowIterator::new()?,
             cell_iter: CellIterator::new()?,
@@ -680,9 +714,33 @@ impl TerminalCore {
             run_buf: String::with_capacity(128),
             fonts: MonoFonts::load(),
             ui_font: fonts::UiFont::load(),
-            base_font_size: 15.0,
+            config: normalized_cfg,
+            persist_config,
+            base_font_size: font_size,
             focused: false,
         })
+    }
+
+    fn snapshot_config(&self) -> config::Config {
+        config::Config {
+            font_size: self.base_font_size,
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| config::TabConfig {
+                    cwd: tab.current_cwd().to_string_lossy().into_owned(),
+                })
+                .collect(),
+            active_tab: self.active_tab.min(self.tabs.len().saturating_sub(1)),
+        }
+    }
+
+    fn save_session_config(&mut self) {
+        if !self.persist_config {
+            return;
+        }
+        self.config = self.snapshot_config();
+        self.config.save();
     }
 
     fn active(&self) -> &TerminalTab {
@@ -705,7 +763,18 @@ impl TerminalCore {
         let rows = self.rows;
         let cw = self.cell_w_px;
         let ch = self.cell_h_px;
-        self.tabs[0].start_pty(entity, pty_proxy, cols, rows, cw, ch)
+        let mut first_err: Option<anyhow::Error> = None;
+        for tab in &mut self.tabs {
+            if let Err(err) = tab.start_pty(entity, pty_proxy.clone(), cols, rows, cw, ch)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn emit_wake(&mut self, tab_id: usize) {
@@ -999,6 +1068,26 @@ impl TerminalCore {
         cx.needs_redraw();
     }
 
+    fn set_font_size(&mut self, cx: &mut EventContext, new_size: f32) {
+        let clamped = config::clamp_font_size(new_size);
+        if (clamped - self.base_font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.base_font_size = clamped;
+        self.save_session_config();
+        self.hovered_link = None;
+        if let Some(input_entity) = self.input_entity {
+            cx.emit_to(
+                input_entity,
+                input_bar::InputBarEvent::SetFontSize(clamped),
+            );
+        }
+        if let Some(sidebar_entity) = self.sidebar_entity {
+            cx.emit_to(sidebar_entity, sidebar::SidebarEvent::SetFontSize(clamped));
+        }
+        cx.needs_redraw();
+    }
+
     fn sync_tab_bar(&self, cx: &mut EventContext) {
         if let Some(tab_bar) = self.tab_bar_entity {
             let summaries = self
@@ -1042,9 +1131,9 @@ impl TerminalCore {
             );
         }
         let win_title = if tab.last_title.is_empty() {
-            "tty — bash".to_owned()
+            "NewTerm — bash".to_owned()
         } else {
-            format!("tty — {}", tab.last_title)
+            format!("NewTerm — {}", tab.last_title)
         };
         cx.emit(WindowEvent::SetTitle(win_title));
         self.sync_tab_bar(cx);
@@ -1220,6 +1309,10 @@ impl TerminalCore {
         if idx >= self.tabs.len() {
             return false;
         }
+        if self.tabs.len() == 1 {
+            // Persist the last remaining tab's directory before closing the window.
+            self.save_session_config();
+        }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             return true;
@@ -1246,8 +1339,9 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(cx: &mut Context) -> Handle<'_, Self> {
-        let core = TerminalCore::new().expect("failed to initialize libghostty-vt terminal");
+    pub fn new(cx: &mut Context, cfg: config::Config) -> Handle<'_, Self> {
+        let core = TerminalCore::new_with_config(cfg, true)
+            .expect("failed to initialize libghostty-vt terminal");
         let pty_proxy = cx.get_proxy();
         let ui_proxy = cx.get_proxy();
         let handle = Self {
@@ -1386,7 +1480,7 @@ impl View for TerminalView {
                         core.tabs[tab_idx].last_title = title.clone();
                         tab_bar_dirty = true;
                         if is_active {
-                            cx.emit(WindowEvent::SetTitle(format!("tty — {title}")));
+                            cx.emit(WindowEvent::SetTitle(format!("NewTerm — {title}")));
                         }
                     }
 
@@ -1639,6 +1733,16 @@ impl View for TerminalView {
                 }
                 cx.needs_redraw();
             }
+            TerminalEvent::AdjustFontSize(delta) => {
+                let mut core = self.core.borrow_mut();
+                let next = core.base_font_size + *delta;
+                core.set_font_size(cx, next);
+            }
+            TerminalEvent::ResetFontSize => {
+                self.core
+                    .borrow_mut()
+                    .set_font_size(cx, config::DEFAULT_FONT_SIZE);
+            }
             TerminalEvent::NewTab => {
                 self.core.borrow_mut().open_new_tab(cx);
             }
@@ -1695,6 +1799,12 @@ impl View for TerminalView {
         });
 
         event.map(|window_event, _| match window_event {
+            WindowEvent::WindowClose => {
+                let mut core = self.core.borrow_mut();
+                if !core.tabs.is_empty() {
+                    core.save_session_config();
+                }
+            }
             WindowEvent::FocusIn => {
                 self.core.borrow_mut().focused = true;
                 cx.needs_redraw();
@@ -1986,6 +2096,27 @@ impl View for TerminalView {
                 }
                 let mods = *cx.modifiers();
                 if mods.ctrl() && !mods.alt() && !mods.logo() {
+                    match code {
+                        Code::Equal | Code::NumpadAdd => {
+                            let mut core = self.core.borrow_mut();
+                            let next = core.base_font_size + config::FONT_SIZE_STEP;
+                            core.set_font_size(cx, next);
+                            return;
+                        }
+                        Code::Minus | Code::NumpadSubtract => {
+                            let mut core = self.core.borrow_mut();
+                            let next = core.base_font_size - config::FONT_SIZE_STEP;
+                            core.set_font_size(cx, next);
+                            return;
+                        }
+                        Code::Digit0 | Code::Numpad0 => {
+                            self.core
+                                .borrow_mut()
+                                .set_font_size(cx, config::DEFAULT_FONT_SIZE);
+                            return;
+                        }
+                        _ => {}
+                    }
                     if *code == Code::KeyF {
                         let mut core = self.core.borrow_mut();
                         let should_open = !core.search.is_open();
@@ -3655,6 +3786,44 @@ mod tests {
             "expected new tab PTY to start in src directory, got OSC 7 pwd={observed_pwd:?}"
         );
         pty.write_all(b"exit\r");
+    }
+
+    #[test]
+    fn session_config_saves_and_restores_multiple_tabs_and_cwds() {
+        let root_dir = std::env::current_dir().unwrap();
+        let src_dir = root_dir.join("src");
+        let docs_dir = root_dir.join("docs");
+        assert!(src_dir.is_dir() && docs_dir.is_dir());
+
+        let saved = config::Config {
+            font_size: 17.0,
+            tabs: vec![
+                config::TabConfig {
+                    cwd: root_dir.to_string_lossy().into_owned(),
+                },
+                config::TabConfig {
+                    cwd: src_dir.to_string_lossy().into_owned(),
+                },
+                config::TabConfig {
+                    cwd: docs_dir.to_string_lossy().into_owned(),
+                },
+            ],
+            active_tab: 2,
+        };
+
+        let core = TerminalCore::new_with_config(saved.clone(), false).unwrap();
+        assert_eq!(core.tabs.len(), 3);
+        assert_eq!(core.active_tab, 2);
+        assert_eq!(core.base_font_size, 17.0);
+        assert_eq!(core.tabs[0].current_cwd(), root_dir);
+        assert_eq!(core.tabs[1].current_cwd(), src_dir);
+        assert_eq!(core.tabs[2].current_cwd(), docs_dir);
+        assert_eq!(core.tabs[0].tab_title(), dir_basename(&root_dir));
+        assert_eq!(core.tabs[1].tab_title(), "src");
+        assert_eq!(core.tabs[2].tab_title(), "docs");
+
+        let snap = core.snapshot_config();
+        assert_eq!(snap, saved);
     }
 
     #[test]

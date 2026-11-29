@@ -391,9 +391,9 @@ pub fn open_in_default_app(path: &Path) {
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Invoke-Item -LiteralPath $env:TTY_OPEN_TARGET",
+                "Invoke-Item -LiteralPath $env:NEWTERM_OPEN_TARGET",
             ])
-            .env("TTY_OPEN_TARGET", &clean)
+            .env("NEWTERM_OPEN_TARGET", &clean)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }

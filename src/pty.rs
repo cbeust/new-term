@@ -18,11 +18,11 @@ pub enum PtyEvent {
 
 /// Locate a usable `bash` executable.
 ///
-/// Respects `TTY_SHELL` when set. On Windows, prefers Git Bash / MSYS2 bash
+/// Respects `NEWTERM_SHELL` when set. On Windows, prefers Git Bash / MSYS2 bash
 /// before falling back to `"bash"` so the broken WSL shim on `PATH` does not
 /// intercept launches.
 pub fn find_bash() -> PathBuf {
-    if let Ok(shell) = std::env::var("TTY_SHELL")
+    if let Ok(shell) = std::env::var("NEWTERM_SHELL")
         && !shell.trim().is_empty()
     {
         return PathBuf::from(shell);
@@ -306,13 +306,13 @@ fn is_bash_executable(path: &std::path::Path) -> bool {
 }
 
 fn write_bash_rcfile() -> Option<PathBuf> {
-    let rcfile = std::env::temp_dir().join("tty-bashrc.sh");
+    let rcfile = std::env::temp_dir().join("newterm-bashrc.sh");
     let contents = concat!(
         "[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n",
         "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
         "PS1=''\n",
         "PS0=$'\\033]133;C\\007'\n",
-        "PROMPT_COMMAND='__tty_ec=$?; printf \"\\033]133;D;%d\\007\\033]7;file://%s%s\\007\\033]133;A\\007\" \"$__tty_ec\" \"${HOSTNAME:-localhost}\" \"$PWD\"'\n",
+        "PROMPT_COMMAND='__newterm_ec=$?; printf \"\\033]133;D;%d\\007\\033]7;file://%s%s\\007\\033]133;A\\007\" \"$__newterm_ec\" \"${HOSTNAME:-localhost}\" \"$PWD\"'\n",
         "bind 'set show-all-if-unmodified on' 2>/dev/null\n",
     );
     std::fs::write(&rcfile, contents.as_bytes()).ok()?;

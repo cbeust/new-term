@@ -21,7 +21,7 @@ A modern, keyboard-first terminal emulator written in Rust, powered by [`libghos
 
 ### Error Output Highlighting
 
-`tty` captures each command's exit status via `OSC 133;D;<exit_code>` shell integration:
+`NewTerm` captures each command's exit status via `OSC 133;D;<exit_code>` shell integration:
 
 - Whenever a command exits with a **non-zero exit code**, both its centered command header and all of its output text are rendered in red (`#F38BA8`), making failures immediately stand out in scrollback.
 - Subsequent commands that succeed (`exit code 0`) return to normal colors while earlier failed blocks remain highlighted in red.
@@ -73,7 +73,7 @@ Press **`Ctrl+F`** from either the input bar or the terminal area to open a floa
 
 ### Running Command Indicator
 
-`tty` tracks shell execution state via OSC 133 (`133;C` / `133;D` / `133;A`) shell integration:
+`NewTerm` tracks shell execution state via OSC 133 (`133;C` / `133;D` / `133;A`) shell integration:
 
 - While a command is running, the input bar shows an animated dot spinner with `"Running..."` (or a pulsing caret if you start typing the next command).
 - The active tab in the tab bar displays a `•` running indicator next to its title.
@@ -135,6 +135,15 @@ Right-clicking any existing file path in terminal output (text, image, or binary
 | `Mouse Wheel` / `↑` `↓` `PgUp` `PgDn` `Home` `End` | Scroll text file in focused sidebar |
 | Click `×` or press `Esc` | Close the right sidebar |
 
+### Font Size & Preferences
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl++` (`Ctrl+=` or `Ctrl+Numpad+`) | Increase font size (saved automatically) |
+| `Ctrl+-` (`Ctrl+Numpad-`) | Decrease font size (saved automatically) |
+| `Ctrl+0` (`Ctrl+Numpad0`) | Reset font size to default (`15.0`) |
+
+Font size changes apply across the terminal output, input bar, and right sidebar and are persisted in `config.json` inside your platform config directory (`%APPDATA%\NewTerm\config.json` on Windows, `~/Library/Application Support/NewTerm/config.json` on macOS, `~/.config/NewTerm/config.json` on Linux).
+
 ### Tabs
 | Shortcut | Action |
 | --- | --- |
@@ -173,7 +182,7 @@ Right-clicking any existing file path in terminal output (text, image, or binary
 
 ### Prerequisites
 - Rust toolchain (`cargo` / `rustc`)
-- `git` and `bash` (on Windows, Git Bash or MSYS2 `bash.exe` is detected automatically; set `TTY_SHELL` to override)
+- `git` and `bash` (on Windows, Git Bash or MSYS2 `bash.exe` is detected automatically; set `NEWTERM_SHELL` to override)
 - **Zig `0.15.2`** (required by `libghostty-vt-sys`): `build.rs` automatically downloads, SHA-256-verifies, and installs Zig `0.15.2` into `$CARGO_HOME` if `zig` is not already on `PATH`. *(Note: on a fresh machine without `zig`, Cargo runs dependency build scripts in parallel with `build.rs`; if the first `cargo build` fails before Zig finishes downloading, simply re-run `cargo build`.)*
 
 ### Build & Run

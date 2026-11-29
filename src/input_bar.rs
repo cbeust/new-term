@@ -2,6 +2,7 @@ use vizia::prelude::*;
 use vizia::vg;
 
 use crate::TerminalEvent;
+use crate::config;
 use crate::fonts::MonoFonts;
 
 pub(crate) enum PromptEvent {
@@ -12,18 +13,10 @@ pub(crate) enum InputBarEvent {
     SyncCompletedLine { text: String, cursor_chars: usize },
     SetCompletionOpen(bool),
     SetSearchOpen(bool),
+    SetFontSize(f32),
     SetRunning(bool),
     Focus,
     AnimTick,
-}
-
-/// Build the initial right-aligned prompt from the current user, host, and working directory.
-pub fn initial_prompt() -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "~".to_owned());
-    let home = current_home_dir();
-    format_prompt_with_home(&cwd, home.as_deref())
 }
 
 /// Format a local filesystem path into the shortened prompt display string.
@@ -699,7 +692,7 @@ pub struct TerminalInputView {
 }
 
 impl TerminalInputView {
-    pub fn new(cx: &mut Context, output_entity: Entity) -> Handle<'_, Self> {
+    pub fn new(cx: &mut Context, output_entity: Entity, font_size: f32) -> Handle<'_, Self> {
         let anim_timer = cx.add_timer(
             std::time::Duration::from_millis(33),
             None,
@@ -713,7 +706,7 @@ impl TerminalInputView {
             output_entity,
             buffer: InputBuffer::new(),
             fonts: MonoFonts::load(),
-            base_font_size: 15.0,
+            base_font_size: config::clamp_font_size(font_size),
             focused: true,
             dragging: false,
             completion_open: false,
@@ -813,6 +806,10 @@ impl View for TerminalInputView {
                     cx.focus();
                     self.focused = true;
                 }
+                cx.needs_redraw();
+            }
+            InputBarEvent::SetFontSize(size) => {
+                self.base_font_size = config::clamp_font_size(*size);
                 cx.needs_redraw();
             }
             InputBarEvent::SetRunning(is_running) => {
@@ -1055,6 +1052,29 @@ impl View for TerminalInputView {
                 }
 
                 if mods.ctrl() {
+                    if !mods.alt() && !mods.logo() {
+                        match code {
+                            Code::Equal | Code::NumpadAdd => {
+                                cx.emit_to(
+                                    self.output_entity,
+                                    TerminalEvent::AdjustFontSize(config::FONT_SIZE_STEP),
+                                );
+                                return;
+                            }
+                            Code::Minus | Code::NumpadSubtract => {
+                                cx.emit_to(
+                                    self.output_entity,
+                                    TerminalEvent::AdjustFontSize(-config::FONT_SIZE_STEP),
+                                );
+                                return;
+                            }
+                            Code::Digit0 | Code::Numpad0 => {
+                                cx.emit_to(self.output_entity, TerminalEvent::ResetFontSize);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if *code == Code::KeyF {
                         self.dismiss_completion(cx);
                         cx.emit_to(self.output_entity, TerminalEvent::OpenSearch);

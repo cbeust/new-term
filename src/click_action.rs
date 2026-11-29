@@ -469,7 +469,7 @@ mod tests {
         }
 
         // Binary file (NUL bytes) -> sidebar_kind is None, still resolves as a file
-        let bin_path = std::env::temp_dir().join("tty_test_binary_file.bin");
+        let bin_path = std::env::temp_dir().join("newterm_test_binary_file.bin");
         std::fs::write(&bin_path, b"\x00\x01\x02\x03BIN").unwrap();
         let bin_str = bin_path.to_string_lossy().into_owned();
         let bin_row: Vec<char> = bin_str.chars().collect();
