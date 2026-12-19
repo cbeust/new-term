@@ -22,6 +22,8 @@ fn main() {
     #[cfg(windows)]
     embed_windows_icon();
 
+    embed_ghostty_vt_dll();
+
     if is_zig_on_path() {
         return;
     }
@@ -77,6 +79,55 @@ fn embed_windows_icon() {
     if let Err(err) = res.compile() {
         println!("cargo:warning=failed to embed Windows application icon: {err}");
     }
+}
+
+fn embed_ghostty_vt_dll() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+
+    let include_var = env::var_os("DEP_GHOSTTY_VT_INCLUDE").unwrap_or_else(|| {
+        panic!("DEP_GHOSTTY_VT_INCLUDE must be set by libghostty-vt-sys on Windows MSVC builds")
+    });
+
+    let dll_src = env::split_paths(&include_var)
+        .filter_map(|inc| inc.parent().map(|prefix| prefix.join("bin").join("ghostty-vt.dll")))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "could not locate ghostty-vt.dll relative to DEP_GHOSTTY_VT_INCLUDE={}",
+                include_var.to_string_lossy()
+            )
+        });
+
+    println!("cargo:rerun-if-changed={}", dll_src.display());
+
+    let bytes = fs::read(&dll_src)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", dll_src.display()));
+    let hash_hex = format!("{:016x}", fnv1a_64(&bytes));
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
+    let dll_dst = out_dir.join("ghostty-vt.dll");
+    let up_to_date = fs::read(&dll_dst).is_ok_and(|existing| existing == bytes);
+    if !up_to_date {
+        fs::write(&dll_dst, &bytes)
+            .unwrap_or_else(|err| panic!("failed to write {}: {err}", dll_dst.display()));
+    }
+
+    println!("cargo:rustc-env=GHOSTTY_VT_DLL_HASH={hash_hex}");
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:ghostty-vt.dll");
+    println!("cargo:rustc-link-lib=delayimp");
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn is_zig_on_path() -> bool {

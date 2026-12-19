@@ -1,7 +1,18 @@
 [package]
 name = "NewTerm"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2024"
+description = "A modern, keyboard-first terminal emulator powered by libghostty-vt and Vizia"
+license = "MIT"
+repository = "https://github.com/cbeust/new-term"
+readme = "README.md"
+keywords = ["terminal", "emulator", "ghostty", "vizia", "pty"]
+categories = ["command-line-utilities", "gui"]
+exclude = ["docs/screenshots/*", "copy-to-public.sh", ".idea/*", ".github/*", "justfile"]
+
+[[bin]]
+name = "NewTerm"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
@@ -16,6 +27,30 @@ vizia = "0.4.0"
 
 [target.'cfg(windows)'.dependencies]
 libghostty-vt = { version = "0.2.2", features = ["link-dynamic"] }
+libghostty-vt-sys = { version = "0.2.2", features = ["link-dynamic"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[package.metadata.binstall]
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/NewTerm-v{ version }-windows-x86_64.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/NewTerm-v{ version }-macos-arm64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "NewTerm.app/Contents/MacOS/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/NewTerm-v{ version }-macos-x86_64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "NewTerm.app/Contents/MacOS/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/NewTerm-v{ version }-linux-x86_64.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "NewTerm/{ bin }{ binary-ext }"

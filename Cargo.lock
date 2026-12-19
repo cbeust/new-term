@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "NewTerm"
-version = "0.1.1"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "dirs",
  "libghostty-vt",
+ "libghostty-vt-sys",
  "portable-pty",
  "ratatui",
  "serde",

@@ -310,11 +310,77 @@ fn write_bash_rcfile() -> Option<PathBuf> {
     let contents = concat!(
         "[ -f /etc/bash.bashrc ] && . /etc/bash.bashrc\n",
         "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+        // `--rcfile` skips login-shell startup files, so source the first of
+        // ~/.bash_profile, ~/.bash_login, ~/.profile (bash's login order) ourselves.
+        "for __newterm_rc in \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do\n",
+        "  if [ -f \"$__newterm_rc\" ]; then . \"$__newterm_rc\"; break; fi\n",
+        "done\n",
+        "unset __newterm_rc\n",
         "PS1=''\n",
         "PS0=$'\\033]133;C\\007'\n",
         "PROMPT_COMMAND='__newterm_ec=$?; printf \"\\033]133;D;%d\\007\\033]7;file://%s%s\\007\\033]133;A\\007\" \"$__newterm_ec\" \"${HOSTNAME:-localhost}\" \"$PWD\"'\n",
         "bind 'set show-all-if-unmodified on' 2>/dev/null\n",
     );
-    std::fs::write(&rcfile, contents.as_bytes()).ok()?;
+    write_rcfile_atomically(&rcfile, contents.as_bytes()).ok()?;
     Some(rcfile)
+}
+
+fn write_rcfile_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    let (temp_path, mut file) = loop {
+        let name = format!(
+            "newterm-bashrc-{}-{}.tmp",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp_path = path.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => break (temp_path, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let result = file.write_all(contents);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_rcfile_writes_never_expose_partial_contents() {
+        let dir = std::env::temp_dir().join(format!("newterm-rcfile-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("bashrc");
+        let contents = vec![b'x'; 8192];
+        std::fs::write(&path, &contents).unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let path = &path;
+                let contents = &contents;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        write_rcfile_atomically(path, contents).unwrap();
+                        assert_eq!(std::fs::read(path).unwrap(), *contents);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

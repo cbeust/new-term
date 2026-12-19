@@ -1,6 +1,8 @@
 mod click_action;
 mod completion;
 mod config;
+#[cfg(all(windows, target_env = "msvc"))]
+mod embedded_dll;
 mod file_menu;
 mod fonts;
 mod input;
@@ -60,6 +62,18 @@ const SELECTION_BG: RgbColor = RgbColor {
 const BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x45, 0x47, 0x5A);
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(windows, target_env = "msvc"))]
+    embedded_dll::ensure_loaded()?;
+
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!(
+            "{} {}",
+            option_env!("CARGO_BIN_NAME").unwrap_or("NewTerm"),
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
     let initial_config = config::Config::load();
     let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let (initial_tabs, initial_active) = initial_config.resolved_tabs(&fallback_cwd);
@@ -664,6 +678,10 @@ struct HoveredLink {
     action: click_action::ClickAction,
 }
 
+fn selection_drag_x(x: f32, cell_w: f32, geometry_cell_w: u32) -> f64 {
+    f64::from(x) / f64::from(cell_w) * f64::from(geometry_cell_w)
+}
+
 struct TerminalCore {
     tabs: Vec<TerminalTab>,
     active_tab: usize,
@@ -983,7 +1001,10 @@ impl TerminalCore {
         };
         let _ = self
             .drag_event
-            .set_position((mx - bounds.x) as f64, (my - bounds.y) as f64)
+            .set_position(
+                selection_drag_x(mx - bounds.x, cell_w, geometry.cell_width),
+                (my - bounds.y) as f64,
+            )
             .and_then(|ev| ev.set_rectangle(rectangle));
 
         if let Ok(grid_ref) = tab
@@ -4548,6 +4569,21 @@ mod tests {
     }
 
     #[test]
+    fn selection_drag_x_preserves_cell_position_with_fractional_widths() {
+        for cell_w in [8.4_f32, 8.6] {
+            let geometry_cell_w = cell_w.round() as u32;
+            for col in [0.0_f32, 10.0, 100.0] {
+                for fraction in [0.25_f32, 0.75] {
+                    let x = (col + fraction) * cell_w;
+                    let actual = selection_drag_x(x, cell_w, geometry_cell_w);
+                    let expected = f64::from(col + fraction) * f64::from(geometry_cell_w);
+                    assert!((actual - expected).abs() < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn terminal_selection_gesture_and_copy_text() {
         let mut core = TerminalCore::new().unwrap();
         let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
@@ -4565,8 +4601,10 @@ mod tests {
 
         // Drag selection across "hello world"
         core.begin_selection_press(bounds, 1.0, cell_w * 0.5, cell_h * 0.5, 1);
-        core.update_selection_drag(bounds, 1.0, cell_w * 10.5, cell_h * 0.5, false);
-        assert!(core.finish_selection_release(bounds, 1.0, cell_w * 10.5, cell_h * 0.5).is_none());
+        core.update_selection_drag(bounds, 1.0, cell_w * 10.25, cell_h * 0.5, false);
+        assert_eq!(core.active().selected_text().as_deref(), Some("hello worl"));
+        core.update_selection_drag(bounds, 1.0, cell_w * 10.75, cell_h * 0.5, false);
+        assert!(core.finish_selection_release(bounds, 1.0, cell_w * 10.75, cell_h * 0.5).is_none());
         assert_eq!(core.active().selected_text().as_deref(), Some("hello world"));
 
         // RenderState exposes row.selection() on the selected row

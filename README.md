@@ -190,6 +190,29 @@ Font size changes apply across the terminal output, input bar, and right sidebar
 - `git` and `bash` (on Windows, Git Bash or MSYS2 `bash.exe` is detected automatically; set `NEWTERM_SHELL` to override)
 - **Zig `0.15.2`** (required by `libghostty-vt-sys`): `build.rs` automatically downloads, SHA-256-verifies, and installs Zig `0.15.2` into `$CARGO_HOME` if `zig` is not already on `PATH`. *(Note: on a fresh machine without `zig`, Cargo runs dependency build scripts in parallel with `build.rs`; if the first `cargo build` fails before Zig finishes downloading, simply re-run `cargo build`.)*
 
+### Install
+Install the standalone `NewTerm` binary into `~/.cargo/bin` (on Windows, `ghostty-vt.dll` is embedded and delay-loaded automatically so no sidecar DLL is needed):
+
+From crates.io (once published):
+```bash
+cargo install NewTerm
+```
+
+Prebuilt binary via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (skips compiling Ghostty/Skia):
+```bash
+cargo binstall NewTerm
+```
+
+From Git:
+```bash
+cargo install --git https://github.com/cbeust/new-term
+```
+
+From a local checkout:
+```bash
+cargo install --path .
+```
+
 ### Build & Run
 ```bash
 cargo run
