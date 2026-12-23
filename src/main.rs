@@ -741,7 +741,7 @@ impl TerminalCore {
                 shell_entry.map(|s| s.name.as_str()),
                 shell_entry.map(|s| std::path::Path::new(s.path.trim())),
             );
-            tabs.push(TerminalTab::new(
+            let mut tab = TerminalTab::new(
                 id,
                 DEFAULT_COLS,
                 DEFAULT_ROWS,
@@ -749,7 +749,14 @@ impl TerminalCore {
                 tab_cfg.title,
                 shell_id,
                 shell_icon,
-            )?);
+            )?;
+            if let Some(saved) = tab_cfg.saved_output
+                && !saved.is_empty()
+            {
+                tab.terminal.vt_write(saved.as_bytes());
+                tab.terminal.vt_write(b"\r\n");
+            }
+            tabs.push(tab);
         }
         let next_tab_id = tabs.len();
 
@@ -795,10 +802,15 @@ impl TerminalCore {
             tabs: self
                 .tabs
                 .iter()
-                .map(|tab| config::TabConfig {
-                    cwd: tab.current_cwd().to_string_lossy().into_owned(),
-                    title: tab.custom_title.clone(),
-                    shell_id: tab.shell_id,
+                .map(|tab| {
+                    let saved = tab.terminal.snapshot_tail_text(config::MAX_SAVED_TAB_BYTES);
+                    let saved_output = (!saved.is_empty()).then_some(saved);
+                    config::TabConfig {
+                        cwd: tab.current_cwd().to_string_lossy().into_owned(),
+                        title: tab.custom_title.clone(),
+                        shell_id: tab.shell_id,
+                        saved_output,
+                    }
                 })
                 .collect(),
             active_tab: self.active_tab.min(self.tabs.len().saturating_sub(1)),

@@ -8,6 +8,7 @@ pub const MAX_FONT_SIZE: f32 = 40.0;
 pub const FONT_SIZE_STEP: f32 = 1.0;
 pub const DEFAULT_BASH_SHELL_ID: u32 = 1;
 pub const DEFAULT_POWERSHELL_SHELL_ID: u32 = 2;
+pub const MAX_SAVED_TAB_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShellConfig {
@@ -23,6 +24,8 @@ pub struct TabConfig {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_output: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub struct ResolvedTabConfig {
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub shell_id: Option<u32>,
+    pub saved_output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -129,6 +133,7 @@ impl Config {
                     cwd: fallback_cwd.to_path_buf(),
                     title: None,
                     shell_id: None,
+                    saved_output: None,
                 }],
                 0,
             );
@@ -149,10 +154,16 @@ impl Config {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let saved_output = t
+                    .saved_output
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| crate::vt::truncate_tail_utf8(s, MAX_SAVED_TAB_BYTES));
                 ResolvedTabConfig {
                     cwd,
                     title,
                     shell_id: t.shell_id,
+                    saved_output,
                 }
             })
             .collect();

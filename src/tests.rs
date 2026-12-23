@@ -689,16 +689,19 @@
                     cwd: root_dir.to_string_lossy().into_owned(),
                     title: None,
                     shell_id: Some(config::DEFAULT_BASH_SHELL_ID),
+                    saved_output: None,
                 },
                 config::TabConfig {
                     cwd: src_dir.to_string_lossy().into_owned(),
                     title: Some("Backend".to_string()),
                     shell_id: Some(config::DEFAULT_BASH_SHELL_ID),
+                    saved_output: None,
                 },
                 config::TabConfig {
                     cwd: docs_dir.to_string_lossy().into_owned(),
                     title: Some("Docs".to_string()),
                     shell_id: Some(config::DEFAULT_BASH_SHELL_ID),
+                    saved_output: None,
                 },
             ],
             active_tab: 2,
@@ -750,16 +753,19 @@
                     cwd: root_dir.to_string_lossy().into_owned(),
                     title: None,
                     shell_id: Some(1),
+                    saved_output: None,
                 },
                 config::TabConfig {
                     cwd: root_dir.to_string_lossy().into_owned(),
                     title: None,
                     shell_id: Some(1),
+                    saved_output: None,
                 },
                 config::TabConfig {
                     cwd: root_dir.to_string_lossy().into_owned(),
                     title: None,
                     shell_id: Some(2),
+                    saved_output: None,
                 },
             ],
             active_tab: 2,
@@ -864,6 +870,64 @@
         assert_eq!(
             format_window_title(Some("PowerShell")),
             format!("NewTerm v{ver} — PowerShell")
+        );
+    }
+    #[test]
+    fn session_config_saves_and_restores_tab_output_4kb() {
+        let root_dir = std::env::current_dir().unwrap();
+        let initial = config::Config {
+            font_size: 15.0,
+            tabs: vec![
+                config::TabConfig {
+                    cwd: root_dir.to_string_lossy().into_owned(),
+                    title: Some("tab1".to_string()),
+                    shell_id: Some(config::DEFAULT_BASH_SHELL_ID),
+                    saved_output: None,
+                },
+                config::TabConfig {
+                    cwd: root_dir.to_string_lossy().into_owned(),
+                    title: Some("tab2".to_string()),
+                    shell_id: Some(config::DEFAULT_POWERSHELL_SHELL_ID),
+                    saved_output: None,
+                },
+            ],
+            active_tab: 1,
+            ..config::Config::default()
+        };
+
+        let mut core = TerminalCore::new_with_config(initial, false).unwrap();
+        for i in 0..160 {
+            let line = format!("tab1-line-{i:03} {}\r\n", "a".repeat(35));
+            core.tabs[0].terminal.vt_write(line.as_bytes());
+        }
+        core.tabs[1].terminal.vt_write(b"PS> Get-Date\r\nWednesday\r\n");
+
+        let path = std::env::temp_dir()
+            .join(format!("newterm-saved-output-{}.json", std::process::id()));
+        core.snapshot_config().save_to(&path).unwrap();
+        let reloaded_cfg = config::Config::load_from(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let tab1_saved = reloaded_cfg.tabs[0].saved_output.as_deref().expect("tab1 saved output");
+        assert!(tab1_saved.len() <= config::MAX_SAVED_TAB_BYTES);
+        assert!(tab1_saved.contains("tab1-line-159"));
+        assert!(!tab1_saved.contains("tab1-line-000"));
+
+        let tab2_saved = reloaded_cfg.tabs[1].saved_output.as_deref().expect("tab2 saved output");
+        assert!(tab2_saved.contains("PS> Get-Date"));
+        assert!(tab2_saved.contains("Wednesday"));
+
+        let restored = TerminalCore::new_with_config(reloaded_cfg, false).unwrap();
+        let tab1_lines = extract_visible_lines(&restored.tabs[0].terminal);
+        assert!(
+            tab1_lines.iter().any(|l| l.contains("tab1-line-159")),
+            "expected tab1 restored output, got: {tab1_lines:?}"
+        );
+        let tab2_lines = extract_visible_lines(&restored.tabs[1].terminal);
+        assert!(
+            tab2_lines.iter().any(|l| l.contains("PS> Get-Date"))
+                && tab2_lines.iter().any(|l| l.contains("Wednesday")),
+            "expected tab2 restored output, got: {tab2_lines:?}"
         );
     }
     #[test]
@@ -1643,11 +1707,13 @@
                         cwd: cwd.to_string_lossy().into_owned(),
                         title: Some("Backend".to_string()),
                         shell_id: Some(1),
+                        saved_output: None,
                     },
                     config::TabConfig {
                         cwd: cwd.to_string_lossy().into_owned(),
                         title: Some("ops".to_string()),
                         shell_id: Some(2),
+                        saved_output: None,
                     },
                 ],
                 active_tab: 0,
@@ -1751,16 +1817,19 @@
                         cwd: cwd.to_string_lossy().into_owned(),
                         title: None,
                         shell_id: Some(1),
+                        saved_output: None,
                     },
                     config::TabConfig {
                         cwd: src_dir.to_string_lossy().into_owned(),
                         title: None,
                         shell_id: Some(1),
+                        saved_output: None,
                     },
                     config::TabConfig {
                         cwd: cwd.to_string_lossy().into_owned(),
                         title: Some("PowerShell".to_string()),
                         shell_id: Some(2),
+                        saved_output: None,
                     },
                 ],
                 active_tab: 2,
@@ -2372,11 +2441,13 @@ mod config_tests {
                         .into_owned(),
                     title: None,
                     shell_id: None,
+                    saved_output: None,
                 },
                 TabConfig {
                     cwd: src_dir.to_string_lossy().into_owned(),
                     title: Some("Backend".to_owned()),
                     shell_id: None,
+                    saved_output: None,
                 },
             ],
             active_tab: 1,
@@ -2394,11 +2465,13 @@ mod config_tests {
                     cwd: fallback.clone(),
                     title: None,
                     shell_id: None,
+                    saved_output: None,
                 },
                 ResolvedTabConfig {
                     cwd: src_dir,
                     title: Some("Backend".to_owned()),
                     shell_id: None,
+                    saved_output: None,
                 },
             ]
         );
@@ -2413,6 +2486,7 @@ mod config_tests {
                 cwd: "/nonexistent/path/for/newterm/test".to_owned(),
                 title: Some("   ".to_owned()),
                 shell_id: None,
+                saved_output: None,
             }],
             active_tab: 5,
         };
@@ -2423,6 +2497,7 @@ mod config_tests {
                 cwd: fallback,
                 title: None,
                 shell_id: None,
+                saved_output: None,
             }]
         );
         assert_eq!(stale_active, 0);
@@ -3111,8 +3186,20 @@ mod tab_bar_tests {
 mod system_menu_tests {
     use crate::config::Config;
     use crate::ensure_config_file_exists;
-    use crate::system_menu::{IDM_EDIT_CONFIG, is_edit_config_syscommand};
+    use crate::system_menu::{IDM_EDIT_CONFIG, is_edit_config_syscommand, select_ico_entry};
 
+    #[test]
+    fn ico_entry_selection_picks_appropriate_resolution() {
+        let ico = include_bytes!("../assets/icon.ico");
+        let e16 = select_ico_entry(ico, 16).expect("16px entry");
+        let e32 = select_ico_entry(ico, 32).expect("32px entry");
+        let e48 = select_ico_entry(ico, 48).expect("48px entry");
+        let e256 = select_ico_entry(ico, 256).expect("256px entry");
+        assert!(!e16.is_empty());
+        assert!(e32.len() > e16.len());
+        assert!(e48.len() > e32.len());
+        assert!(e256.len() > e48.len());
+    }
     #[test]
     fn syscommand_id_matches_masked_wparam() {
         const {
@@ -3167,6 +3254,20 @@ mod vt_tests {
         assert_eq!(term.viewport_top_y(), bottom);
     }
 
+    #[test]
+    fn snapshot_tail_text_caps_at_4kb_on_utf8_and_line_boundary() {
+        let mut term = VtTerminal::new(100, 10, 500);
+        // Write > 6KB of multi-line UTF-8 text (including multi-byte characters).
+        for i in 0..140 {
+            let line = format!("line-{i:03} café — {}\r\n", "x".repeat(40));
+            term.vt_write(line.as_bytes());
+        }
+        let snap = term.snapshot_tail_text(4096);
+        assert!(snap.len() <= 4096, "expected <= 4096 bytes, got {}", snap.len());
+        assert!(snap.starts_with("line-"), "expected clean line start, got: {:?}", &snap[..snap.len().min(40)]);
+        assert!(!snap.contains("line-000"), "oldest line should be dropped");
+        assert!(snap.contains("line-139"), "newest line should be kept");
+    }
     #[test]
     fn encode_key_down_and_bracketed_paste() {
         let mut term = VtTerminal::new(40, 5, 50);

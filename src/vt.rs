@@ -563,6 +563,50 @@ impl VtTerminal {
         (text, cursor_chars.min(keep_len))
     }
 
+    /// Capture up to `max_bytes` of the most recent terminal output (scrollback + active screen),
+    /// trimmed of trailing empty lines and truncated on a clean UTF-8 line boundary.
+    pub fn snapshot_tail_text(&self, max_bytes: usize) -> String {
+        if max_bytes == 0 {
+            return String::new();
+        }
+        let history = self.scrollback_rows();
+        let total = history + usize::from(self.rows());
+        let cols = self.term.columns();
+        let grid = self.term.grid();
+        let mut lines: Vec<String> = Vec::with_capacity(total);
+
+        for screen_y in 0..total {
+            let line = Line(screen_y as i32 - history as i32);
+            let row = &grid[line];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    for &zw in extra {
+                        s.push(zw);
+                    }
+                }
+            }
+            let trimmed_len = s.trim_end_matches(' ').len();
+            s.truncate(trimmed_len);
+            lines.push(s);
+        }
+
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+
+        let joined = lines.join("\r\n");
+        truncate_tail_utf8(&joined, max_bytes)
+    }
+
     fn viewport_to_point(&self, col: usize, viewport_row: usize) -> Point {
         let max_col = self.term.columns().saturating_sub(1);
         let max_row = self.term.screen_lines().saturating_sub(1);
@@ -571,6 +615,28 @@ impl VtTerminal {
         let line = Line(clamped_row as i32 - self.display_offset() as i32);
         Point::new(line, Column(clamped_col))
     }
+}
+
+pub fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || text.is_empty() {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    // If we landed mid-line, advance to the start of the next complete line when possible.
+    if start > 0
+        && text.as_bytes()[start - 1] != b'\n'
+        && let Some(rel_nl) = text[start..].find('\n')
+        && start + rel_nl + 1 < text.len()
+    {
+        start += rel_nl + 1;
+    }
+    text[start..].to_owned()
 }
 
 fn dim_rgb(c: RgbColor) -> RgbColor {
