@@ -3279,3 +3279,42 @@ mod tab_bar_tests {
         assert!(ps_blue_pixels > 10, "expected blue pixels in powershell icon, got {ps_blue_pixels}");
     }
 }
+
+mod system_menu_tests {
+    use crate::config::Config;
+    use crate::ensure_config_file_exists;
+    use crate::system_menu::{IDM_EDIT_CONFIG, is_edit_config_syscommand};
+
+    #[test]
+    fn syscommand_id_matches_masked_wparam() {
+        const {
+            assert!(IDM_EDIT_CONFIG < 0xF000);
+            assert!(IDM_EDIT_CONFIG & 0xFFF0 == IDM_EDIT_CONFIG);
+        }
+        assert!(is_edit_config_syscommand(IDM_EDIT_CONFIG));
+        assert!(is_edit_config_syscommand(IDM_EDIT_CONFIG | 0x0003));
+        assert!(!is_edit_config_syscommand(0xF060)); // SC_CLOSE
+        assert!(!is_edit_config_syscommand(IDM_EDIT_CONFIG + 0x10));
+    }
+
+    #[test]
+    fn ensure_config_file_exists_creates_when_missing_and_preserves_existing() {
+        let path = std::env::temp_dir()
+            .join(format!("newterm-edit-config-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let cfg = Config::default();
+        ensure_config_file_exists(&path, &cfg).expect("create missing config");
+        let created = std::fs::read_to_string(&path).expect("read created config");
+        let parsed: Config = serde_json::from_str(&created).expect("valid JSON");
+        assert_eq!(parsed.font_size, cfg.font_size);
+
+        let custom = r#"{"font_size": 21.0, "default_shell": 2}"#;
+        std::fs::write(&path, custom).expect("write custom config");
+        ensure_config_file_exists(&path, &cfg).expect("preserve existing config");
+        let after = std::fs::read_to_string(&path).expect("read preserved config");
+        assert_eq!(after, custom);
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

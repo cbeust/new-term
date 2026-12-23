@@ -10,6 +10,7 @@ mod input_bar;
 mod pty;
 mod search;
 mod sidebar;
+mod system_menu;
 mod tab_bar;
 #[cfg(test)]
 mod tests;
@@ -206,6 +207,7 @@ pub(crate) enum TerminalEvent {
     OpenTabMenu { tab_idx: usize, anchor_x: f32 },
     RenameTab { tab_idx: usize, name: Option<String> },
     CancelTabRename,
+    EditConfig,
     SetTabBarEntity(Entity),
     SetSidebarEntity(Entity),
     SetDividerEntity(Entity),
@@ -702,6 +704,16 @@ impl TerminalTab {
     }
 }
 
+fn ensure_config_file_exists(
+    path: &std::path::Path,
+    cfg: &config::Config,
+) -> std::io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    cfg.save_to(path)
+}
+
 fn dir_basename(path: &std::path::Path) -> String {
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && !name.is_empty()
@@ -764,6 +776,7 @@ struct TerminalCore {
     persist_config: bool,
     base_font_size: f32,
     focused: bool,
+    system_menu_installed: bool,
 }
 
 impl Drop for TerminalCore {
@@ -844,6 +857,7 @@ impl TerminalCore {
             persist_config,
             base_font_size: font_size,
             focused: false,
+            system_menu_installed: false,
         })
     }
 
@@ -871,6 +885,30 @@ impl TerminalCore {
         }
         self.config = self.snapshot_config();
         self.config.save();
+    }
+
+    fn try_install_system_menu(&mut self) {
+        if self.system_menu_installed {
+            return;
+        }
+        if let (Some(entity), Some(proxy)) = (self.self_entity, self.ui_proxy.clone())
+            && system_menu::install_edit_config_item(entity, proxy)
+        {
+            self.system_menu_installed = true;
+        }
+    }
+
+    fn edit_config_file(&mut self) {
+        let Some(path) = config::Config::path() else {
+            eprintln!("could not determine config.json path");
+            return;
+        };
+        let snapshot = self.snapshot_config();
+        if let Err(err) = ensure_config_file_exists(&path, &snapshot) {
+            eprintln!("failed to create config file {}: {err}", path.display());
+            return;
+        }
+        file_menu::open_in_default_app(&path);
     }
 
     fn active(&self) -> &TerminalTab {
@@ -2068,6 +2106,13 @@ impl View for TerminalView {
                     cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
                 }
             }
+            TerminalEvent::EditConfig => {
+                let mut core = self.core.borrow_mut();
+                core.edit_config_file();
+                if let Some(input_entity) = core.input_entity {
+                    cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+                }
+            }
             TerminalEvent::SetTabBarEntity(entity) => {
                 let mut core = self.core.borrow_mut();
                 core.tab_bar_entity = Some(*entity);
@@ -2096,7 +2141,9 @@ impl View for TerminalView {
                 }
             }
             WindowEvent::FocusIn => {
-                self.core.borrow_mut().focused = true;
+                let mut core = self.core.borrow_mut();
+                core.focused = true;
+                core.try_install_system_menu();
                 cx.needs_redraw();
             }
             WindowEvent::FocusOut => {
@@ -2358,6 +2405,7 @@ impl View for TerminalView {
                 let bounds = cx.bounds();
                 let scale = cx.scale_factor().max(1.0);
                 let mut core = self.core.borrow_mut();
+                core.try_install_system_menu();
                 let size_px = core.base_font_size * scale;
                 let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(size_px);
                 if core.resize_to_bounds(bounds.w, bounds.h, cell_w, cell_h) {
