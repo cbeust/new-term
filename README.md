@@ -4,6 +4,8 @@ A modern, keyboard-first terminal emulator written in Rust, powered by [`alacrit
 
 `NewTerm` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, supports multiple shells (e.g. bash and PowerShell) with per-tab icons and themes, and overlays Ratatui-rendered text-mode popups for smart Tab completion, interactive command history, and multi-shell tab selection.
 
+![NewTerm multi-shell TUI chooser](docs/screenshots/shell-picker.png)
+
 ---
 
 ## Install
