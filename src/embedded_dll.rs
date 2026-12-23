@@ -14,7 +14,7 @@ unsafe extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
 }
 
-fn extract_dll_to(base_dir: &Path, hash: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+pub(crate) fn extract_dll_to(base_dir: &Path, hash: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     let dir = base_dir.join("NewTerm").join("lib").join(hash);
     let target_file = dir.join("ghostty-vt.dll");
     let expected_len = bytes.len() as u64;
@@ -95,37 +95,4 @@ pub fn ensure_loaded() -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_dll_writes_and_reuses_cached_copy() {
-        let base = std::env::temp_dir().join(format!(
-            "new-term-dll-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let payload = b"fake-dll-payload";
-        let path1 = extract_dll_to(&base, "deadbeef01234567", payload).unwrap();
-        assert_eq!(fs::read(&path1).unwrap(), payload);
-
-        let mtime1 = fs::metadata(&path1).unwrap().modified().unwrap();
-        let path2 = extract_dll_to(&base, "deadbeef01234567", payload).unwrap();
-        assert_eq!(path1, path2);
-        let mtime2 = fs::metadata(&path2).unwrap().modified().unwrap();
-        assert_eq!(mtime1, mtime2);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn ensure_loaded_extracts_and_loads_ghostty_dll() {
-        ensure_loaded().expect("embedded ghostty-vt.dll should extract and load");
-    }
 }

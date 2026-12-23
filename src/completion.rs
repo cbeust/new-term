@@ -215,6 +215,91 @@ impl HistoryPopup {
     }
 }
 
+pub(crate) struct ShellPickerPopup {
+    shells: Vec<crate::config::ShellConfig>,
+    default_shell_id: u32,
+    list_state: ListState,
+}
+
+impl ShellPickerPopup {
+    pub(crate) fn new(
+        shells: Vec<crate::config::ShellConfig>,
+        default_shell_id: u32,
+    ) -> Option<Self> {
+        let shells: Vec<crate::config::ShellConfig> = shells
+            .into_iter()
+            .filter(|s| !s.path.trim().is_empty())
+            .collect();
+        if shells.len() <= 1 {
+            return None;
+        }
+        let initial = shells
+            .iter()
+            .position(|s| s.id == default_shell_id)
+            .unwrap_or(0);
+        let mut list_state = ListState::default();
+        list_state.select(Some(initial));
+        Some(Self {
+            shells,
+            default_shell_id,
+            list_state,
+        })
+    }
+
+    pub(crate) fn selected_shell(&self) -> Option<&crate::config::ShellConfig> {
+        let idx = self.list_state.selected()?;
+        self.shells.get(idx)
+    }
+
+    pub(crate) fn move_up(&mut self) {
+        if self.shells.is_empty() {
+            return;
+        }
+        let next = match self.list_state.selected() {
+            Some(0) | None => self.shells.len() - 1,
+            Some(i) => i - 1,
+        };
+        self.list_state.select(Some(next));
+    }
+
+    pub(crate) fn move_down(&mut self) {
+        if self.shells.is_empty() {
+            return;
+        }
+        let next = match self.list_state.selected() {
+            Some(i) if i + 1 < self.shells.len() => i + 1,
+            _ => 0,
+        };
+        self.list_state.select(Some(next));
+    }
+
+    pub(crate) fn render_buffer(&mut self, avail_cols: u16, avail_rows: u16) -> Option<Buffer> {
+        let labels: Vec<(String, bool)> = self
+            .shells
+            .iter()
+            .map(|s| {
+                if s.id == self.default_shell_id {
+                    (format!("{} (default) — {}", s.name, s.path), true)
+                } else {
+                    (format!("{} — {}", s.name, s.path), false)
+                }
+            })
+            .collect();
+        let entries: Vec<(&str, bool)> = labels
+            .iter()
+            .map(|(label, is_accent)| (label.as_str(), *is_accent))
+            .collect();
+        render_listbox_buffer(
+            "New Tab — Select Shell",
+            " ↑/↓ Move · Enter Open · Esc Cancel ",
+            &entries,
+            &mut self.list_state,
+            avail_cols,
+            avail_rows,
+        )
+    }
+}
+
 fn render_listbox_buffer(
     title: &str,
     hint: &str,
@@ -382,7 +467,7 @@ fn clamp_to_char_boundary(s: &str, idx: usize) -> usize {
 
 /// Locate the byte range of the token immediately ending at `cursor` and whether it is in
 /// command position (the first word of a command or right after `|`, `;`, `&&`, `||`).
-fn find_completion_token(line: &str, cursor: usize) -> (usize, usize, bool) {
+pub(crate) fn find_completion_token(line: &str, cursor: usize) -> (usize, usize, bool) {
     let before = &line[..cursor];
     let bytes = before.as_bytes();
 
@@ -665,130 +750,5 @@ fn dedup_key(name: &str) -> String {
         name.to_ascii_lowercase()
     } else {
         name.to_owned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_token_handles_command_and_argument_positions() {
-        assert_eq!(find_completion_token("ca", 2), (0, 2, true));
-        assert_eq!(find_completion_token("ls src/", 7), (3, 7, false));
-        assert_eq!(find_completion_token("ls ", 3), (3, 3, false));
-        assert_eq!(find_completion_token("echo hi | gr", 12), (10, 12, true));
-        assert_eq!(find_completion_token("ls \"my fi", 9), (3, 9, false));
-    }
-
-    #[test]
-    fn popup_navigation_selection_and_ratatui_render() {
-        let cwd = std::env::current_dir().unwrap();
-        let action = CompletionPopup::open("ls src/", 7, &cwd);
-        let CompletionAction::ShowPopup(mut popup) = action else {
-            panic!("expected multiple completions for 'ls src/'");
-        };
-
-        assert!(popup.items().len() >= 4);
-        assert_eq!(popup.selected_index(), 0);
-
-        // Move down, then wrap up.
-        popup.move_down();
-        assert_eq!(popup.selected_index(), 1);
-        popup.move_up();
-        assert_eq!(popup.selected_index(), 0);
-        popup.move_up();
-        assert_eq!(popup.selected_index(), popup.items().len() - 1);
-        popup.move_down();
-        assert_eq!(popup.selected_index(), 0);
-
-        // Render text-mode Ratatui box and verify borders + items appear.
-        let buf = popup
-            .render_buffer(80, 20)
-            .expect("should render Ratatui buffer");
-        let mut rendered = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                rendered.push_str(buf[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
-        assert!(rendered.contains("Completions (1/"), "missing title:\n{rendered}");
-        assert!(rendered.contains("╭"), "missing rounded border:\n{rendered}");
-        assert!(rendered.contains("> "), "missing highlight symbol:\n{rendered}");
-        assert!(rendered.contains("main.rs"), "missing src/main.rs:\n{rendered}");
-
-        // Applying selection replaces only the completed token.
-        let (completed, cursor_chars) = popup.apply_selection().expect("selection should apply");
-        assert!(completed.starts_with("ls src/"));
-        assert!(completed.ends_with(' '));
-        assert_eq!(cursor_chars, completed.chars().count());
-    }
-
-    #[test]
-    fn unique_completion_returns_immediate() {
-        let cwd = std::env::current_dir().unwrap();
-        let action = CompletionPopup::open("cat Cargo.t", 11, &cwd);
-        match action {
-            CompletionAction::Immediate { text, cursor_chars } => {
-                assert_eq!(text, "cat Cargo.toml ");
-                assert_eq!(cursor_chars, text.chars().count());
-            }
-            other => panic!("expected Immediate completion, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn history_popup_navigation_and_ratatui_render() {
-        assert!(HistoryPopup::new(Vec::new()).is_none());
-
-        let mut popup = HistoryPopup::new(vec![
-            HistoryEntry {
-                command: "cargo test".to_owned(),
-                start_y: 25,
-            },
-            HistoryEntry {
-                command: "git status".to_owned(),
-                start_y: 10,
-            },
-            HistoryEntry {
-                command: "ls -la".to_owned(),
-                start_y: 0,
-            },
-        ])
-        .expect("non-empty history should open popup");
-
-        assert_eq!(popup.selected_entry().unwrap().command, "cargo test");
-        assert_eq!(popup.selected_entry().unwrap().start_y, 25);
-
-        popup.move_down();
-        assert_eq!(popup.selected_entry().unwrap().command, "git status");
-        assert_eq!(popup.selected_entry().unwrap().start_y, 10);
-
-        popup.move_down();
-        assert_eq!(popup.selected_entry().unwrap().command, "ls -la");
-        assert_eq!(popup.selected_entry().unwrap().start_y, 0);
-
-        // Wrap back to newest.
-        popup.move_down();
-        assert_eq!(popup.selected_entry().unwrap().command, "cargo test");
-
-        // Wrap up to oldest.
-        popup.move_up();
-        assert_eq!(popup.selected_entry().unwrap().command, "ls -la");
-
-        let buf = popup
-            .render_buffer(80, 20)
-            .expect("should render history popup");
-        let mut rendered = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                rendered.push_str(buf[(x, y)].symbol());
-            }
-            rendered.push('\n');
-        }
-        assert!(rendered.contains("History (3/3)"), "missing title:\n{rendered}");
-        assert!(rendered.contains("cargo test"), "missing command:\n{rendered}");
-        assert!(rendered.contains("> ls -la"), "missing highlighted item:\n{rendered}");
     }
 }

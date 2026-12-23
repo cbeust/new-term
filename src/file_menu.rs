@@ -75,10 +75,10 @@ pub struct FileContextMenu {
     pub hovered: Option<usize>,
 }
 
-struct MenuLayout {
-    rect: vg::Rect,
-    pad_y: f32,
-    row_h: f32,
+pub(crate) struct MenuLayout {
+    pub(crate) rect: vg::Rect,
+    pub(crate) pad_y: f32,
+    pub(crate) row_h: f32,
     row_inset_x: f32,
     icon_cx_offset: f32,
     label_x_offset: f32,
@@ -120,7 +120,7 @@ impl FileContextMenu {
         self.hovered = Some(prev);
     }
 
-    fn compute_layout(
+    pub(crate) fn compute_layout(
         &self,
         bounds: BoundingBox,
         scale: f32,
@@ -484,106 +484,4 @@ fn percent_encode_uri_path(path: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clean_native_path_resolves_dot_segments_without_verbatim_prefix() {
-        let cwd = std::env::current_dir().unwrap();
-        let cleaned = clean_native_path(Path::new("./src/../Cargo.toml"));
-        assert_eq!(cleaned, cwd.join("Cargo.toml"));
-        let s = cleaned.to_string_lossy();
-        assert!(
-            !s.starts_with(r"\\?\"),
-            "clean_native_path should not introduce verbatim prefix: {s}"
-        );
-    }
-
-    #[test]
-    fn menu_layout_clamps_to_bounds_and_hits_all_items() {
-        let ui_font = UiFont::load();
-        let bounds = BoundingBox::from_min_max(0.0, 28.0, 400.0, 300.0);
-        // Anchor near bottom-right corner to exercise clamping.
-        let menu = FileContextMenu::new(
-            PathBuf::from("Cargo.toml"),
-            Some(SidebarKind::Text),
-            (2, 10, 20),
-            390.0,
-            260.0,
-        );
-        let (font, _, _) = ui_font.font_for_size(13.0);
-        let layout = menu.compute_layout(bounds, 1.0, &font);
-
-        assert!(layout.rect.left >= bounds.x + 4.0 - 0.01);
-        assert!(layout.rect.right <= bounds.x + bounds.w - 4.0 + 0.01);
-        assert!(layout.rect.top >= bounds.y + 4.0 - 0.01);
-        assert!(layout.rect.bottom <= bounds.y + bounds.h - 4.0 + 0.01);
-
-        let mid_x = layout.rect.left + layout.rect.width() * 0.5;
-        for idx in 0..FileMenuItem::ALL.len() {
-            let row_mid_y = layout.rect.top + layout.pad_y + (idx as f32 + 0.5) * layout.row_h;
-            assert_eq!(
-                menu.item_at(bounds, 1.0, &ui_font, mid_x, row_mid_y),
-                Some(idx)
-            );
-            assert!(menu.contains_point(bounds, 1.0, &ui_font, mid_x, row_mid_y));
-        }
-
-        // Outside menu bounds returns None / false.
-        assert_eq!(
-            menu.item_at(bounds, 1.0, &ui_font, layout.rect.left - 10.0, layout.rect.top),
-            None
-        );
-        assert!(!menu.contains_point(bounds, 1.0, &ui_font, layout.rect.left - 10.0, layout.rect.top));
-    }
-
-    #[test]
-    fn menu_keyboard_navigation_wraps() {
-        let mut menu = FileContextMenu::new(
-            PathBuf::from("Cargo.toml"),
-            Some(SidebarKind::Text),
-            (0, 0, 10),
-            20.0,
-            20.0,
-        );
-        assert_eq!(menu.hovered, None);
-
-        menu.move_down();
-        assert_eq!(menu.hovered, Some(0));
-        menu.move_down();
-        assert_eq!(menu.hovered, Some(1));
-        menu.move_down();
-        assert_eq!(menu.hovered, Some(2));
-        menu.move_down();
-        assert_eq!(menu.hovered, Some(3));
-        menu.move_down();
-        assert_eq!(menu.hovered, Some(0));
-
-        menu.move_up();
-        assert_eq!(menu.hovered, Some(3));
-        menu.move_up();
-        assert_eq!(menu.hovered, Some(2));
-    }
-
-    #[test]
-    fn menu_draws_onto_raster_surface_with_and_without_hover() {
-        let ui_font = UiFont::load();
-        let bounds = BoundingBox::from_min_max(0.0, 0.0, 600.0, 400.0);
-        let mut surface =
-            vg::surfaces::raster_n32_premul((600, 400)).expect("create Skia raster surface");
-        let mut menu = FileContextMenu::new(
-            PathBuf::from("Cargo.toml"),
-            Some(SidebarKind::Text),
-            (1, 5, 15),
-            40.0,
-            40.0,
-        );
-
-        menu.draw(surface.canvas(), bounds, 1.0, &ui_font);
-        menu.hovered = Some(2);
-        menu.draw(surface.canvas(), bounds, 1.0, &ui_font);
-    }
 }

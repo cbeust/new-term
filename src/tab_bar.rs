@@ -1,13 +1,64 @@
+use std::path::Path;
+
 use vizia::prelude::*;
 use vizia::vg;
 
 use crate::TerminalEvent;
 use crate::fonts::{MonoFonts, UiFont};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ShellIcon {
+    #[default]
+    Bash,
+    PowerShell,
+    Cmd,
+    Zsh,
+    Fish,
+    Generic,
+}
+
+impl ShellIcon {
+    pub(crate) fn from_shell(name: Option<&str>, path: Option<&Path>) -> Self {
+        let name_lower = name
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty());
+        let stem_lower = path
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let has_both_none = name_lower.is_none() && stem_lower.is_none();
+        let name_s = name_lower.as_deref().unwrap_or("");
+        let stem_s = stem_lower.as_deref().unwrap_or("");
+
+        if stem_s.contains("pwsh")
+            || stem_s.contains("powershell")
+            || name_s.contains("pwsh")
+            || name_s.contains("powershell")
+        {
+            Self::PowerShell
+        } else if matches!(stem_s, "bash" | "sh" | "dash" | "ash") || name_s.contains("bash") {
+            Self::Bash
+        } else if stem_s == "cmd" || name_s.contains("cmd") || name_s.contains("command prompt") {
+            Self::Cmd
+        } else if stem_s == "zsh" || name_s.contains("zsh") {
+            Self::Zsh
+        } else if stem_s == "fish" || name_s.contains("fish") {
+            Self::Fish
+        } else if has_both_none {
+            Self::Bash
+        } else {
+            Self::Generic
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TabSummary {
     pub title: String,
     pub running: bool,
+    pub shell_icon: ShellIcon,
 }
 
 pub(crate) enum TabBarEvent {
@@ -330,12 +381,17 @@ pub struct TabBarView {
 }
 
 impl TabBarView {
-    pub fn new(cx: &mut Context, initial_title: String) -> Handle<'_, Self> {
+    pub fn new(
+        cx: &mut Context,
+        initial_title: String,
+        initial_shell_icon: ShellIcon,
+    ) -> Handle<'_, Self> {
         Self {
             output_entity: None,
             tabs: vec![TabSummary {
                 title: initial_title,
                 running: false,
+                shell_icon: initial_shell_icon,
             }],
             active: 0,
             renaming: None,
@@ -694,9 +750,20 @@ impl TabBarView {
 
                 canvas.restore();
             } else {
-                // Title text (prefixed with index and optional running indicator).
-                let pad_x = 10.0 * scale;
-                let text_left = tab_rect.left + pad_x;
+                // Shell icon badge followed by title text.
+                let pad_x = 8.0 * scale;
+                let icon_w = 16.0 * scale;
+                let icon_h = 13.0 * scale;
+                let icon_gap = 6.0 * scale;
+                let icon_rect = vg::Rect::from_xywh(
+                    tab_rect.left + pad_x,
+                    tab_rect.top + (tab_rect.height() - icon_h) * 0.5,
+                    icon_w,
+                    icon_h,
+                );
+                draw_shell_icon(canvas, &self.fonts, icon_rect, scale, tab.shell_icon, is_active);
+
+                let text_left = icon_rect.right + icon_gap;
                 let text_right = (close_rect.left - 4.0 * scale).max(text_left);
                 let max_chars = (((text_right - text_left) / cell_w).floor() as usize).max(1);
 
@@ -750,6 +817,185 @@ impl TabBarView {
     }
 }
 
+fn draw_shell_icon(
+    canvas: &Canvas,
+    fonts: &MonoFonts,
+    rect: vg::Rect,
+    scale: f32,
+    icon: ShellIcon,
+    is_active: bool,
+) {
+    let radius = 3.0 * scale;
+    let rrect = vg::RRect::new_rect_xy(rect, radius, radius);
+
+    let (fill, border, fg) = match icon {
+        ShellIcon::PowerShell => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x01, 0x24, 0x56),
+                    vg::Color::from_rgb(0x60, 0xA5, 0xFA),
+                    vg::Color::from_rgb(0xFF, 0xFF, 0xFF),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x1E, 0x3A, 0x5F),
+                    vg::Color::from_rgb(0x3B, 0x5B, 0x8A),
+                    vg::Color::from_rgb(0xCB, 0xD5, 0xE1),
+                )
+            }
+        }
+        ShellIcon::Bash => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x1B, 0x33, 0x28),
+                    vg::Color::from_rgb(0xA6, 0xE3, 0xA1),
+                    vg::Color::from_rgb(0xA6, 0xE3, 0xA1),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x22, 0x2B, 0x2A),
+                    vg::Color::from_rgb(0x5B, 0x7A, 0x62),
+                    vg::Color::from_rgb(0x7A, 0x9E, 0x80),
+                )
+            }
+        }
+        ShellIcon::Cmd => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x11, 0x11, 0x1B),
+                    vg::Color::from_rgb(0xBA, 0xC2, 0xDE),
+                    vg::Color::from_rgb(0xCD, 0xD6, 0xF4),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x11, 0x11, 0x1B),
+                    vg::Color::from_rgb(0x58, 0x5B, 0x70),
+                    vg::Color::from_rgb(0x7F, 0x84, 0x9C),
+                )
+            }
+        }
+        ShellIcon::Zsh => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x2E, 0x22, 0x42),
+                    vg::Color::from_rgb(0xCB, 0xA6, 0xF7),
+                    vg::Color::from_rgb(0xCB, 0xA6, 0xF7),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x26, 0x23, 0x35),
+                    vg::Color::from_rgb(0x7A, 0x6A, 0x96),
+                    vg::Color::from_rgb(0x9A, 0x86, 0xB8),
+                )
+            }
+        }
+        ShellIcon::Fish => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x3B, 0x28, 0x20),
+                    vg::Color::from_rgb(0xFA, 0xB3, 0x87),
+                    vg::Color::from_rgb(0xFA, 0xB3, 0x87),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x2D, 0x26, 0x24),
+                    vg::Color::from_rgb(0x8C, 0x6B, 0x5A),
+                    vg::Color::from_rgb(0x9E, 0x7A, 0x65),
+                )
+            }
+        }
+        ShellIcon::Generic => {
+            if is_active {
+                (
+                    vg::Color::from_rgb(0x31, 0x32, 0x44),
+                    vg::Color::from_rgb(0x89, 0xB4, 0xFA),
+                    vg::Color::from_rgb(0xE2, 0xE8, 0xF0),
+                )
+            } else {
+                (
+                    vg::Color::from_rgb(0x25, 0x26, 0x34),
+                    vg::Color::from_rgb(0x58, 0x5B, 0x70),
+                    vg::Color::from_rgb(0x94, 0xA3, 0xB8),
+                )
+            }
+        }
+    };
+
+    let mut paint = vg::Paint::default();
+    paint.set_anti_alias(true);
+    paint.set_style(vg::PaintStyle::Fill);
+    paint.set_color(fill);
+    canvas.draw_rrect(rrect, &paint);
+
+    paint.set_style(vg::PaintStyle::Stroke);
+    paint.set_stroke_width((1.0 * scale).max(1.0));
+    paint.set_color(border);
+    canvas.draw_rrect(rrect, &paint);
+
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+
+    match icon {
+        ShellIcon::PowerShell | ShellIcon::Generic => {
+            paint.set_style(vg::PaintStyle::Stroke);
+            paint.set_stroke_width((1.4 * scale).max(1.2));
+            paint.set_stroke_cap(vg::PaintCap::Round);
+            paint.set_stroke_join(vg::PaintJoin::Round);
+            paint.set_color(fg);
+
+            let mut pb = vg::PathBuilder::new();
+            // `>` chevron
+            pb.move_to((cx - 4.4 * scale, cy - 3.0 * scale));
+            pb.line_to((cx - 1.0 * scale, cy));
+            pb.line_to((cx - 4.4 * scale, cy + 3.0 * scale));
+            // `_` underscore
+            pb.move_to((cx + 0.6 * scale, cy + 3.0 * scale));
+            pb.line_to((cx + 4.4 * scale, cy + 3.0 * scale));
+            let path = pb.detach();
+            canvas.draw_path(&path, &paint);
+        }
+        ShellIcon::Fish => {
+            paint.set_style(vg::PaintStyle::Stroke);
+            paint.set_stroke_width((1.3 * scale).max(1.1));
+            paint.set_stroke_cap(vg::PaintCap::Round);
+            paint.set_stroke_join(vg::PaintJoin::Round);
+            paint.set_color(fg);
+
+            let mut pb = vg::PathBuilder::new();
+            // Simple stylized fish silhouette facing right (`><>`)
+            pb.move_to((cx - 5.0 * scale, cy - 2.4 * scale));
+            pb.line_to((cx - 2.4 * scale, cy));
+            pb.line_to((cx - 5.0 * scale, cy + 2.4 * scale));
+            pb.move_to((cx - 2.4 * scale, cy));
+            pb.quad_to(
+                (cx + 1.2 * scale, cy - 4.0 * scale),
+                (cx + 4.8 * scale, cy),
+            );
+            pb.quad_to(
+                (cx + 1.2 * scale, cy + 4.0 * scale),
+                (cx - 2.4 * scale, cy),
+            );
+            let path = pb.detach();
+            canvas.draw_path(&path, &paint);
+        }
+        ShellIcon::Bash | ShellIcon::Cmd | ShellIcon::Zsh => {
+            let glyph = match icon {
+                ShellIcon::Bash => "$_",
+                ShellIcon::Cmd => ">_",
+                ShellIcon::Zsh => "%",
+                _ => "",
+            };
+            let (_, bold, _, _, _, glyph_h, glyph_baseline) = fonts.fonts_for_size(8.5 * scale);
+            let glyph_w = bold.measure_str(glyph, None).0;
+            let gx = cx - glyph_w * 0.5;
+            let gy = rect.top + (rect.height() - glyph_h) * 0.5 + glyph_baseline;
+            paint.set_style(vg::PaintStyle::Fill);
+            paint.set_color(fg);
+            canvas.draw_str(glyph, (gx, gy), &bold, &paint);
+        }
+    }
+}
+
 fn compute_tab_layout(bounds: BoundingBox, scale: f32, tab_count: usize) -> TabRects {
     let plus_w = 30.0 * scale;
     let avail_w = (bounds.w - plus_w).max(0.0);
@@ -797,50 +1043,4 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rename_state_editing_and_normalization() {
-        let mut state = TabRenameState::new(1, "proj".to_string());
-        assert_eq!(state.cursor, 4);
-
-        state.insert_str("ect\n");
-        assert_eq!(state.text, "project");
-        assert_eq!(state.normalized_name(), Some("project".to_string()));
-
-        state.move_left();
-        state.backspace();
-        assert_eq!(state.text, "projet");
-
-        state.move_home();
-        state.delete();
-        assert_eq!(state.text, "rojet");
-
-        state.clear();
-        state.insert_str("   ");
-        assert_eq!(state.normalized_name(), None);
-    }
-
-    #[test]
-    fn tab_context_menu_hit_testing_and_clamping() {
-        let ui_font = UiFont::load();
-        let bounds = BoundingBox::from_min_max(0.0, 28.0, 800.0, 600.0);
-        let menu = TabContextMenu::new(0, 40.0);
-
-        // Inside the "Rename" row near top-left of terminal area.
-        assert!(menu.contains_point(bounds, 1.0, &ui_font, 60.0, 45.0));
-        assert!(menu.is_rename_at(bounds, 1.0, &ui_font, 60.0, 45.0));
-
-        // Far outside the menu.
-        assert!(!menu.contains_point(bounds, 1.0, &ui_font, 500.0, 300.0));
-        assert!(!menu.is_rename_at(bounds, 1.0, &ui_font, 500.0, 300.0));
-
-        // Anchor near right edge should clamp inside bounds.
-        let right_menu = TabContextMenu::new(2, 795.0);
-        assert!(right_menu.contains_point(bounds, 1.0, &ui_font, 750.0, 45.0));
-    }
 }

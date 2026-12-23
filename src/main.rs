@@ -11,6 +11,8 @@ mod pty;
 mod search;
 mod sidebar;
 mod tab_bar;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -49,6 +51,16 @@ const ODD_BLOCK_BG: RgbColor = RgbColor {
     g: 0x26,
     b: 0x3A,
 };
+const POWERSHELL_EVEN_BLOCK_BG: RgbColor = RgbColor {
+    r: 0x01,
+    g: 0x24,
+    b: 0x56,
+};
+const POWERSHELL_ODD_BLOCK_BG: RgbColor = RgbColor {
+    r: 0x07,
+    g: 0x2E,
+    b: 0x66,
+};
 const ERROR_TEXT_FG: RgbColor = RgbColor {
     r: 0xF3,
     g: 0x8B,
@@ -60,6 +72,7 @@ const SELECTION_BG: RgbColor = RgbColor {
     b: 0x73,
 };
 const BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x45, 0x47, 0x5A);
+const POWERSHELL_BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x3B, 0x5B, 0x8A);
 
 fn main() -> anyhow::Result<()> {
     #[cfg(all(windows, target_env = "msvc"))]
@@ -88,7 +101,13 @@ fn main() -> anyhow::Result<()> {
                 .title
                 .clone()
                 .unwrap_or_else(|| dir_basename(&active_tab.cwd));
-            let tab_bar_entity = tab_bar::TabBarView::new(cx, initial_tab_title).entity();
+            let initial_shell = cfg.shell_entry(active_tab.shell_id);
+            let initial_shell_icon = tab_bar::ShellIcon::from_shell(
+                initial_shell.map(|s| s.name.as_str()),
+                initial_shell.map(|s| std::path::Path::new(s.path.trim())),
+            );
+            let tab_bar_entity =
+                tab_bar::TabBarView::new(cx, initial_tab_title, initial_shell_icon).entity();
 
             let mut output_entity = Entity::root();
             let mut sidebar_entity = Entity::root();
@@ -187,6 +206,7 @@ pub(crate) enum TerminalEvent {
 enum ActivePopup {
     Completion(completion::CompletionPopup),
     History(completion::HistoryPopup),
+    ShellPicker(completion::ShellPickerPopup),
 }
 
 struct CommandBlock {
@@ -373,10 +393,19 @@ fn row_block_info<'a>(
     }
 }
 
-fn block_bg(block_id: Option<usize>, default_bg: RgbColor) -> RgbColor {
+fn block_bg(
+    block_id: Option<usize>,
+    default_bg: RgbColor,
+    shell_icon: tab_bar::ShellIcon,
+) -> RgbColor {
+    let (even_bg, odd_bg) = if shell_icon == tab_bar::ShellIcon::PowerShell {
+        (POWERSHELL_EVEN_BLOCK_BG, POWERSHELL_ODD_BLOCK_BG)
+    } else {
+        (EVEN_BLOCK_BG, ODD_BLOCK_BG)
+    };
     match block_id {
-        Some(id) if id % 2 == 1 => ODD_BLOCK_BG,
-        Some(_) => EVEN_BLOCK_BG,
+        Some(id) if id % 2 == 1 => odd_bg,
+        Some(_) => even_bg,
         None => default_bg,
     }
 }
@@ -516,6 +545,8 @@ struct TerminalTab {
     last_pwd: String,
     initial_cwd: PathBuf,
     custom_title: Option<String>,
+    shell_id: Option<u32>,
+    shell_icon: tab_bar::ShellIcon,
     readline_dirty: bool,
     awaiting_tab_sync: bool,
     last_tab_state: Option<(String, usize)>,
@@ -539,13 +570,15 @@ impl TerminalTab {
         rows: u16,
         initial_cwd: PathBuf,
         custom_title: Option<String>,
+        shell_id: Option<u32>,
+        shell_icon: tab_bar::ShellIcon,
     ) -> anyhow::Result<Self> {
         let mut terminal = Terminal::new(TerminalOptions {
             cols,
             rows,
             max_scrollback: 10_000,
         })?;
-        apply_dark_theme(&mut terminal)?;
+        apply_theme(&mut terminal, shell_icon)?;
 
         Ok(Self {
             id,
@@ -557,6 +590,8 @@ impl TerminalTab {
             last_pwd: String::new(),
             initial_cwd,
             custom_title,
+            shell_id,
+            shell_icon,
             readline_dirty: false,
             awaiting_tab_sync: false,
             last_tab_state: None,
@@ -602,14 +637,16 @@ impl TerminalTab {
         rows: u16,
         cell_w_px: u16,
         cell_h_px: u16,
+        shell: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
         let tab_id = self.id;
-        let pty = PtySession::spawn_in_dir(
+        let pty = PtySession::spawn_with_shell(
             cols,
             rows,
             cell_w_px,
             cell_h_px,
             Some(&self.initial_cwd),
+            shell,
             move || {
                 let _ = pty_proxy.emit_to(entity, TerminalEvent::PtyWake(tab_id));
             },
@@ -741,12 +778,20 @@ impl TerminalCore {
 
         let mut tabs = Vec::with_capacity(resolved_tabs.len());
         for (id, tab_cfg) in resolved_tabs.into_iter().enumerate() {
+            let shell_entry = cfg.shell_entry(tab_cfg.shell_id);
+            let shell_id = shell_entry.map(|s| s.id).or(tab_cfg.shell_id);
+            let shell_icon = tab_bar::ShellIcon::from_shell(
+                shell_entry.map(|s| s.name.as_str()),
+                shell_entry.map(|s| std::path::Path::new(s.path.trim())),
+            );
             tabs.push(TerminalTab::new(
                 id,
                 DEFAULT_COLS,
                 DEFAULT_ROWS,
                 tab_cfg.cwd,
                 tab_cfg.title,
+                shell_id,
+                shell_icon,
             )?);
         }
         let next_tab_id = tabs.len();
@@ -796,12 +841,15 @@ impl TerminalCore {
     fn snapshot_config(&self) -> config::Config {
         config::Config {
             font_size: self.base_font_size,
+            shells: self.config.shells.clone(),
+            default_shell: self.config.default_shell,
             tabs: self
                 .tabs
                 .iter()
                 .map(|tab| config::TabConfig {
                     cwd: tab.current_cwd().to_string_lossy().into_owned(),
                     title: tab.custom_title.clone(),
+                    shell_id: tab.shell_id,
                 })
                 .collect(),
             active_tab: self.active_tab.min(self.tabs.len().saturating_sub(1)),
@@ -838,8 +886,16 @@ impl TerminalCore {
         let ch = self.cell_h_px;
         let mut first_err: Option<anyhow::Error> = None;
         for tab in &mut self.tabs {
-            if let Err(err) = tab.start_pty(entity, pty_proxy.clone(), cols, rows, cw, ch)
-                && first_err.is_none()
+            let shell = self.config.shell_path(tab.shell_id);
+            if let Err(err) = tab.start_pty(
+                entity,
+                pty_proxy.clone(),
+                cols,
+                rows,
+                cw,
+                ch,
+                shell.as_deref(),
+            ) && first_err.is_none()
             {
                 first_err = Some(err);
             }
@@ -1213,6 +1269,7 @@ impl TerminalCore {
                 .map(|tab| tab_bar::TabSummary {
                     title: tab.tab_title(),
                     running: tab.command_running,
+                    shell_icon: tab.shell_icon,
                 })
                 .collect();
             cx.emit_to(
@@ -1384,12 +1441,60 @@ impl TerminalCore {
     }
 
     fn open_new_tab(&mut self, cx: &mut EventContext) {
+        self.close_file_menu(cx, false);
+        self.close_tab_menu(cx, false);
+        if matches!(
+            self.active().active_popup,
+            Some(ActivePopup::ShellPicker(_))
+        ) {
+            self.set_active_popup(cx, None);
+            cx.needs_redraw();
+            return;
+        }
+        if let Some(popup) =
+            completion::ShellPickerPopup::new(self.config.shells.clone(), self.config.default_shell)
+        {
+            self.set_active_popup(cx, Some(ActivePopup::ShellPicker(popup)));
+            if let Some(input_entity) = self.input_entity {
+                cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+            }
+            cx.needs_redraw();
+            return;
+        }
+        let (shell_id, shell_path, shell_name) = match self.config.default_shell_entry() {
+            Some(entry) if !entry.path.trim().is_empty() => (
+                Some(entry.id),
+                Some(std::path::PathBuf::from(entry.path.trim())),
+                Some(entry.name.clone()),
+            ),
+            Some(entry) => (Some(entry.id), None, Some(entry.name.clone())),
+            None => (None, None, None),
+        };
+        self.open_new_tab_with_shell(cx, shell_id, shell_path.as_deref(), shell_name.as_deref());
+    }
+
+    fn open_new_tab_with_shell(
+        &mut self,
+        cx: &mut EventContext,
+        shell_id: Option<u32>,
+        shell: Option<&std::path::Path>,
+        shell_name: Option<&str>,
+    ) {
         self.close_tab_menu(cx, false);
         let cwd = self.active().current_cwd();
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
+        let shell_icon = tab_bar::ShellIcon::from_shell(shell_name, shell);
 
-        let mut tab = match TerminalTab::new(tab_id, self.cols, self.rows, cwd, None) {
+        let mut tab = match TerminalTab::new(
+            tab_id,
+            self.cols,
+            self.rows,
+            cwd,
+            None,
+            shell_id,
+            shell_icon,
+        ) {
             Ok(t) => t,
             Err(err) => {
                 eprintln!("failed to create new terminal tab: {err:#}");
@@ -1405,9 +1510,10 @@ impl TerminalCore {
                 self.rows,
                 self.cell_w_px,
                 self.cell_h_px,
+                shell,
             )
         {
-            eprintln!("failed to start bash PTY for new tab: {err:#}");
+            eprintln!("failed to start shell PTY for new tab: {err:#}");
             return;
         }
 
@@ -1749,6 +1855,10 @@ impl View for TerminalView {
                         popup.move_up();
                         popup.selected_entry().map(|e| e.start_y)
                     }
+                    Some(ActivePopup::ShellPicker(popup)) => {
+                        popup.move_up();
+                        None
+                    }
                     None => return,
                 };
                 if let Some(target_y) = scroll_target {
@@ -1767,6 +1877,10 @@ impl View for TerminalView {
                         popup.move_down();
                         popup.selected_entry().map(|e| e.start_y)
                     }
+                    Some(ActivePopup::ShellPicker(popup)) => {
+                        popup.move_down();
+                        None
+                    }
                     None => return,
                 };
                 if let Some(target_y) = scroll_target {
@@ -1776,13 +1890,35 @@ impl View for TerminalView {
             }
             TerminalEvent::PopupAccept => {
                 let mut core = self.core.borrow_mut();
+                if let Some(ActivePopup::ShellPicker(popup)) = core.active().active_popup.as_ref() {
+                    let (shell_id, shell_path, shell_name) = match popup.selected_shell() {
+                        Some(s) => (
+                            Some(s.id),
+                            Some(std::path::PathBuf::from(s.path.trim())),
+                            Some(s.name.clone()),
+                        ),
+                        None => (None, None, None),
+                    };
+                    core.set_active_popup(cx, None);
+                    core.open_new_tab_with_shell(
+                        cx,
+                        shell_id,
+                        shell_path.as_deref(),
+                        shell_name.as_deref(),
+                    );
+                    if let Some(input_entity) = core.input_entity {
+                        cx.emit_to(input_entity, input_bar::InputBarEvent::Focus);
+                    }
+                    cx.needs_redraw();
+                    return;
+                }
                 let selection = match core.active().active_popup.as_ref() {
                     Some(ActivePopup::Completion(popup)) => popup.apply_selection(),
                     Some(ActivePopup::History(popup)) => popup.selected_entry().map(|e| {
                         let cursor_chars = e.command.chars().count();
                         (e.command.clone(), cursor_chars)
                     }),
-                    None => None,
+                    Some(ActivePopup::ShellPicker(_)) | None => None,
                 };
                 core.set_active_popup(cx, None);
                 if let (Some((text, cursor_chars)), Some(input_entity)) =
@@ -2190,6 +2326,9 @@ impl View for TerminalView {
                             core.hovered_link = None;
                             cx.emit(WindowEvent::SetCursor(CursorIcon::Default));
                             match action {
+                                click_action::ClickAction::OpenUrl(url) => {
+                                    click_action::open_url_in_browser(&url);
+                                }
                                 click_action::ClickAction::RunCommand(cmd) => {
                                     core.submit_command(cx, &cmd);
                                 }
@@ -2298,6 +2437,38 @@ impl View for TerminalView {
                     }
                 }
                 let mods = *cx.modifiers();
+                {
+                    let has_popup = self.core.borrow().active().active_popup.is_some();
+                    if has_popup && !mods.ctrl() && !mods.alt() && !mods.logo() {
+                        match code {
+                            Code::ArrowUp => {
+                                cx.emit(TerminalEvent::PopupMoveUp);
+                                return;
+                            }
+                            Code::ArrowDown => {
+                                cx.emit(TerminalEvent::PopupMoveDown);
+                                return;
+                            }
+                            Code::Tab => {
+                                if mods.shift() {
+                                    cx.emit(TerminalEvent::PopupMoveUp);
+                                } else {
+                                    cx.emit(TerminalEvent::PopupMoveDown);
+                                }
+                                return;
+                            }
+                            Code::Enter | Code::NumpadEnter => {
+                                cx.emit(TerminalEvent::PopupAccept);
+                                return;
+                            }
+                            Code::Escape => {
+                                cx.emit(TerminalEvent::PopupCancel);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if mods.ctrl() && !mods.alt() && !mods.logo() {
                     match code {
                         Code::Equal | Code::NumpadAdd => {
@@ -2444,6 +2615,12 @@ impl TerminalCore {
         let active_idx = self.active_tab;
         let core_ref = self;
         let active_tab = &mut core_ref.tabs[active_idx];
+        let shell_icon = active_tab.shell_icon;
+        let separator_color = if shell_icon == tab_bar::ShellIcon::PowerShell {
+            POWERSHELL_BLOCK_SEPARATOR_COLOR
+        } else {
+            BLOCK_SEPARATOR_COLOR
+        };
         let is_primary =
             active_tab.terminal.active_screen().unwrap_or(Screen::Primary) == Screen::Primary;
         let (resolved_blocks, viewport_top_y, last_output_screen_y, cursor_x) = if is_primary {
@@ -2499,10 +2676,10 @@ impl TerminalCore {
                         failed: false,
                     }
                 };
-                let row_bg = block_bg(block_info.block_id, colors.background);
+                let row_bg = block_bg(block_info.block_id, colors.background, shell_icon);
 
                 if let Some(cmd_label) = block_info.header_command {
-                    let top_bg = block_bg(block_info.prev_block_id, colors.background);
+                    let top_bg = block_bg(block_info.prev_block_id, colors.background, shell_icon);
                     let half_h = cell_h * 0.5;
                     if top_bg != colors.background {
                         paint.set_style(vg::PaintStyle::Fill);
@@ -2532,7 +2709,7 @@ impl TerminalCore {
 
                     paint.set_style(vg::PaintStyle::Stroke);
                     paint.set_stroke_width((1.0 * scale).max(1.0));
-                    paint.set_color(BLOCK_SEPARATOR_COLOR);
+                    paint.set_color(separator_color);
                     let left_line_end = (label_x - text_pad).max(bounds.x);
                     if left_line_end > bounds.x {
                         canvas.draw_line((bounds.x, mid_y), (left_line_end, mid_y), &paint);
@@ -2871,16 +3048,30 @@ impl TerminalCore {
             }
         }
 
-        let popup_buf = match core_ref.tabs[active_idx].active_popup.as_mut() {
-            Some(ActivePopup::Completion(popup)) => {
-                popup.render_buffer(core_ref.cols, core_ref.rows)
-            }
-            Some(ActivePopup::History(popup)) => popup.render_buffer(core_ref.cols, core_ref.rows),
+        let popup_render = match core_ref.tabs[active_idx].active_popup.as_mut() {
+            Some(ActivePopup::Completion(popup)) => popup
+                .render_buffer(core_ref.cols, core_ref.rows)
+                .map(|buf| (buf, false)),
+            Some(ActivePopup::History(popup)) => popup
+                .render_buffer(core_ref.cols, core_ref.rows)
+                .map(|buf| (buf, false)),
+            Some(ActivePopup::ShellPicker(popup)) => popup
+                .render_buffer(core_ref.cols, core_ref.rows)
+                .map(|buf| (buf, true)),
             None => None,
         };
-        if let Some(buf) = popup_buf {
-            let origin_col = 1u16.min(core_ref.cols.saturating_sub(buf.area.width));
-            let origin_row = core_ref.rows.saturating_sub(buf.area.height);
+        if let Some((buf, is_centered)) = popup_render {
+            let (origin_col, origin_row) = if is_centered {
+                (
+                    core_ref.cols.saturating_sub(buf.area.width) / 2,
+                    core_ref.rows.saturating_sub(buf.area.height) / 2,
+                )
+            } else {
+                (
+                    1u16.min(core_ref.cols.saturating_sub(buf.area.width)),
+                    core_ref.rows.saturating_sub(buf.area.height),
+                )
+            };
             let origin_x = bounds.x + f32::from(origin_col) * cell_w;
             let origin_y = bounds.y + f32::from(origin_row) * cell_h;
             draw_ratatui_buffer(
@@ -3175,18 +3366,22 @@ fn ratatui_color_to_vg(color: ratatui::style::Color) -> Option<vg::Color> {
     }
 }
 
-fn apply_dark_theme(terminal: &mut Terminal<'_, '_>) -> anyhow::Result<()> {
+fn apply_theme(
+    terminal: &mut Terminal<'_, '_>,
+    shell_icon: tab_bar::ShellIcon,
+) -> anyhow::Result<()> {
+    let default_bg = if shell_icon == tab_bar::ShellIcon::PowerShell {
+        POWERSHELL_EVEN_BLOCK_BG
+    } else {
+        EVEN_BLOCK_BG
+    };
     terminal
         .set_default_fg_color(Some(RgbColor {
             r: 0xCD,
             g: 0xD6,
             b: 0xF4,
         }))?
-        .set_default_bg_color(Some(RgbColor {
-            r: 0x1E,
-            g: 0x1E,
-            b: 0x2E,
-        }))?
+        .set_default_bg_color(Some(default_bg))?
         .set_default_cursor_color(Some(RgbColor {
             r: 0xF5,
             g: 0xE0,
@@ -3217,1465 +3412,4 @@ fn apply_dark_theme(terminal: &mut Terminal<'_, '_>) -> anyhow::Result<()> {
     }
     terminal.set_default_color_palette(Some(palette))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn extract_visible_lines<'alloc, 'cb>(
-        terminal: &Terminal<'alloc, 'cb>,
-        render_state: &mut RenderState<'alloc>,
-        row_iter: &mut RowIterator<'alloc>,
-        cell_iter: &mut CellIterator<'alloc>,
-    ) -> Vec<String> {
-        let snapshot = render_state.update(terminal).unwrap();
-        let mut rows = row_iter.update(&snapshot).unwrap();
-        let mut lines = Vec::new();
-        let mut buf = String::new();
-        while let Some(row) = rows.next() {
-            let mut line = String::new();
-            let mut cells = cell_iter.update(&row).unwrap();
-            while let Some(cell) = cells.next() {
-                buf.clear();
-                cell.graphemes_utf8(&mut buf).unwrap();
-                if buf.is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(&buf);
-                }
-            }
-            lines.push(line.trim_end().to_owned());
-        }
-        lines
-    }
-
-    #[test]
-    fn vt_render_state_parses_ansi() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-
-        terminal.vt_write(b"\x1b[38;2;255;128;0mHello\x1b[0m VT\r\n");
-
-        let snapshot = render_state.update(&terminal).unwrap();
-        let mut rows = row_iter.update(&snapshot).unwrap();
-        let first_row = rows.next().expect("first row exists");
-        let mut cells = cell_iter.update(first_row).unwrap();
-        let first_cell = cells.next().expect("first cell exists");
-        assert_eq!(first_cell.graphemes().unwrap(), vec!['H']);
-        assert_eq!(
-            first_cell.fg_color().unwrap(),
-            Some(RgbColor {
-                r: 255,
-                g: 128,
-                b: 0
-            })
-        );
-        drop(rows);
-        drop(snapshot);
-
-        let lines = extract_visible_lines(&terminal, &mut render_state, &mut row_iter, &mut cell_iter);
-        assert_eq!(lines[0], "Hello VT");
-    }
-
-    #[test]
-    fn bash_pty_roundtrip_through_libghostty_vt() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-
-        let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
-        let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-
-        pty.write_all(b"echo GHOSTTY_VT_READY\r\nexit\r\n");
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut saw_marker = false;
-        while Instant::now() < deadline {
-            while let Ok(ev) = pty.try_recv() {
-                match ev {
-                    PtyEvent::Output(bytes) => terminal.vt_write(&bytes),
-                    PtyEvent::Exited => break,
-                }
-            }
-
-            let lines = extract_visible_lines(
-                &terminal,
-                &mut render_state,
-                &mut row_iter,
-                &mut cell_iter,
-            );
-            if lines.iter().any(|l| l.contains("GHOSTTY_VT_READY")) {
-                saw_marker = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-
-        assert!(saw_marker, "did not observe GHOSTTY_VT_READY in bash PTY output");
-    }
-
-    #[test]
-    fn command_block_alternating_and_separators() {
-        let resolved = vec![
-            ResolvedBlock {
-                start_y: 0,
-                id: 0,
-                command: "echo zero".to_string(),
-                cwd: PathBuf::from("."),
-                failed: false,
-            },
-            ResolvedBlock {
-                start_y: 3,
-                id: 1,
-                command: "echo one".to_string(),
-                cwd: PathBuf::from("."),
-                failed: true,
-            },
-            ResolvedBlock {
-                start_y: 6,
-                id: 2,
-                command: "echo two".to_string(),
-                cwd: PathBuf::from("."),
-                failed: false,
-            },
-        ];
-        // Command 0 (even): header on row 0 (no previous block)
-        assert_eq!(
-            row_block_info(&resolved, 0, 8, 0),
-            RowBlockInfo {
-                block_id: Some(0),
-                prev_block_id: None,
-                header_command: Some("echo zero"),
-                failed: false,
-            }
-        );
-        assert_eq!(
-            row_block_info(&resolved, 2, 8, 0),
-            RowBlockInfo {
-                block_id: Some(0),
-                prev_block_id: None,
-                header_command: None,
-                failed: false,
-            }
-        );
-        // Command 1 (odd, failed): header at row 3, prev block 0
-        assert_eq!(
-            row_block_info(&resolved, 3, 8, 0),
-            RowBlockInfo {
-                block_id: Some(1),
-                prev_block_id: Some(0),
-                header_command: Some("echo one"),
-                failed: true,
-            }
-        );
-        assert_eq!(
-            row_block_info(&resolved, 5, 8, 0),
-            RowBlockInfo {
-                block_id: Some(1),
-                prev_block_id: None,
-                header_command: None,
-                failed: true,
-            }
-        );
-        // Command 2 (even): header at row 6, prev block 1
-        assert_eq!(
-            row_block_info(&resolved, 6, 8, 0),
-            RowBlockInfo {
-                block_id: Some(2),
-                prev_block_id: Some(1),
-                header_command: Some("echo two"),
-                failed: false,
-            }
-        );
-        assert_eq!(
-            row_block_info(&resolved, 7, 8, 0),
-            RowBlockInfo {
-                block_id: Some(2),
-                prev_block_id: None,
-                header_command: None,
-                failed: false,
-            }
-        );
-        // Empty trailing rows below last_output_screen_y (with cursor_x == 0)
-        assert_eq!(
-            row_block_info(&resolved, 8, 8, 0),
-            RowBlockInfo {
-                block_id: None,
-                prev_block_id: None,
-                header_command: None,
-                failed: false,
-            }
-        );
-        assert_eq!(
-            row_block_info(&resolved, 9, 8, 0),
-            RowBlockInfo {
-                block_id: None,
-                prev_block_id: None,
-                header_command: None,
-                failed: false,
-            }
-        );
-
-        // Pruned scrollback preserves parity of rows before the oldest surviving block
-        let pruned = vec![
-            ResolvedBlock {
-                start_y: 5,
-                id: 3,
-                command: "echo three".to_string(),
-                cwd: PathBuf::from("."),
-                failed: false,
-            },
-            ResolvedBlock {
-                start_y: 8,
-                id: 4,
-                command: "echo four".to_string(),
-                cwd: PathBuf::from("."),
-                failed: false,
-            },
-        ];
-        assert_eq!(
-            row_block_info(&pruned, 2, 10, 0),
-            RowBlockInfo {
-                block_id: Some(2),
-                prev_block_id: None,
-                header_command: None,
-                failed: false,
-            }
-        );
-        assert_eq!(
-            row_block_info(&pruned, 5, 10, 0),
-            RowBlockInfo {
-                block_id: Some(3),
-                prev_block_id: Some(2),
-                header_command: Some("echo three"),
-                failed: false,
-            }
-        );
-    }
-
-    #[test]
-    fn command_blocks_track_across_scrollback() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut blocks = CommandBlocks::default();
-
-        blocks.record_start(&terminal, "cmd0", PathBuf::from("."));
-        terminal.vt_write(b"cmd0 line1\r\ncmd0 line2\r\n");
-        blocks.finish_active_block(0);
-
-        blocks.record_start(&terminal, "cmd1", PathBuf::from("."));
-        terminal.vt_write(b"cmd1 line1\r\ncmd1 line2\r\ncmd1 line3\r\n");
-        blocks.finish_active_block(1);
-        // Subsequent stray 0 exit code does not clear cmd1's failed flag.
-        blocks.finish_active_block(0);
-
-        blocks.record_start(&terminal, "cmd2", PathBuf::from("."));
-        terminal.vt_write(b"cmd2 line1\r\ncmd2 line2\r\ncmd2 line3\r\n");
-        blocks.finish_active_block(0);
-
-        let resolved = blocks.resolve();
-        assert_eq!(
-            resolved,
-            vec![
-                ResolvedBlock {
-                    start_y: 0,
-                    id: 0,
-                    command: "cmd0".to_string(),
-                    cwd: PathBuf::from("."),
-                    failed: false,
-                },
-                ResolvedBlock {
-                    start_y: 2,
-                    id: 1,
-                    command: "cmd1".to_string(),
-                    cwd: PathBuf::from("."),
-                    failed: true,
-                },
-                ResolvedBlock {
-                    start_y: 5,
-                    id: 2,
-                    command: "cmd2".to_string(),
-                    cwd: PathBuf::from("."),
-                    failed: false,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn history_selection_scrolls_terminal_to_command_output() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut blocks = CommandBlocks::default();
-
-        blocks.record_start(&terminal, "first_cmd", PathBuf::from("."));
-        terminal.vt_write(b"first_cmd\r\nout1\r\nout2\r\nout3\r\n");
-
-        blocks.record_start(&terminal, "second_cmd", PathBuf::from("."));
-        terminal.vt_write(b"second_cmd\r\nout4\r\nout5\r\nout6\r\n");
-
-        blocks.record_start(&terminal, "third_cmd", PathBuf::from("."));
-        terminal.vt_write(b"third_cmd\r\nout7\r\nout8\r\nout9\r\n");
-
-        let resolved = blocks.resolve();
-        assert_eq!(resolved.len(), 3);
-        let first_y = resolved[0].start_y;
-        let second_y = resolved[1].start_y;
-        assert!(terminal.scrollbar().unwrap().offset > first_y);
-
-        // Selecting the first command scrolls the viewport up to its start row.
-        scroll_terminal_to_screen_y(&mut terminal, first_y);
-        assert_eq!(terminal.scrollbar().unwrap().offset, first_y);
-
-        // Moving to the second command scrolls down to its start row.
-        scroll_terminal_to_screen_y(&mut terminal, second_y);
-        assert_eq!(terminal.scrollbar().unwrap().offset, second_y);
-    }
-
-    #[test]
-    fn truncate_command_label_handles_short_and_long() {
-        assert_eq!(truncate_command_label("ls -la", 6), "ls -la");
-        assert_eq!(truncate_command_label("  ls -la  ", 10), "ls -la");
-        assert_eq!(truncate_command_label("cargo test --release", 10), "cargo tes…");
-        assert_eq!(truncate_command_label("cargo", 1), "…");
-        assert_eq!(truncate_command_label("cargo", 0), "");
-    }
-
-    #[test]
-    fn pty_streams_progressive_chunks_and_coalesces_wakes() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-
-        let wake_count = Arc::new(AtomicUsize::new(0));
-        let wake_counter = Arc::clone(&wake_count);
-        let pty = PtySession::spawn(80, 24, 9, 18, move || {
-            wake_counter.fetch_add(1, Ordering::SeqCst);
-        })
-        .expect("spawn bash PTY");
-
-        let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-
-        pty.write_all(b"for i in 1 2 3; do echo PROG_$i; sleep 0.15; done; exit\r");
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut first_prog_1: Option<Instant> = None;
-        let mut first_prog_3: Option<Instant> = None;
-        let mut batches_with_output = 0usize;
-        let mut exited = false;
-
-        while Instant::now() < deadline {
-            let mut got = false;
-            while let Ok(ev) = pty.try_recv() {
-                match ev {
-                    PtyEvent::Output(bytes) => {
-                        terminal.vt_write(&bytes);
-                        got = true;
-                    }
-                    PtyEvent::Exited => {
-                        exited = true;
-                        break;
-                    }
-                }
-            }
-            let _ = pty.release_wake_and_should_rewake();
-
-            if got {
-                batches_with_output += 1;
-                let lines = extract_visible_lines(
-                    &terminal,
-                    &mut render_state,
-                    &mut row_iter,
-                    &mut cell_iter,
-                );
-                if first_prog_1.is_none() && lines.iter().any(|l| l.contains("PROG_1")) {
-                    first_prog_1 = Some(Instant::now());
-                }
-                if first_prog_3.is_none() && lines.iter().any(|l| l.contains("PROG_3")) {
-                    first_prog_3 = Some(Instant::now());
-                }
-            }
-
-            if exited && first_prog_3.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
-
-        let t1 = first_prog_1.expect("should observe PROG_1 progressively");
-        let t3 = first_prog_3.expect("should observe PROG_3 progressively");
-        assert!(exited, "bash process should exit cleanly");
-        assert!(
-            batches_with_output >= 2,
-            "expected progressive batches, got {batches_with_output}"
-        );
-        assert!(
-            t3.saturating_duration_since(t1) >= Duration::from_millis(100),
-            "PROG_1 and PROG_3 arrived together instead of progressively"
-        );
-        assert!(
-            wake_count.load(Ordering::SeqCst) >= 1,
-            "expected at least one coalesced wake notification"
-        );
-    }
-
-    #[test]
-    fn bash_tab_completion_shows_candidates_and_completes() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-
-        let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
-        let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-
-        // Wait until bash finishes initialization (indicated by OSC 7 pwd).
-        let init_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < init_deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    terminal.vt_write(&bytes);
-                }
-            }
-            if terminal.pwd().is_ok_and(|p| !p.is_empty()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        // Test 1: unique completion ("Cargo.t" -> "Cargo.toml").
-        pty.write_all(b"ls Cargo.t\t");
-        let comp_deadline = Instant::now() + Duration::from_secs(5);
-        let mut completed_line = String::new();
-        while Instant::now() < comp_deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    terminal.vt_write(&bytes);
-                }
-            }
-            if let Some((line, _)) = extract_active_line(&terminal)
-                && line.contains("Cargo.toml")
-            {
-                completed_line = line;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            completed_line.contains("Cargo.toml"),
-            "expected Tab completion to Cargo.toml, active line was {completed_line:?}"
-        );
-
-        // Test 2: ambiguous completion ("src/" -> shows main.rs, pty.rs, etc.).
-        pty.write_all(b"\x01\x0bls src/\t");
-        let cand_deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_candidates = false;
-        while Instant::now() < cand_deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    terminal.vt_write(&bytes);
-                }
-            }
-            let lines = extract_visible_lines(
-                &terminal,
-                &mut render_state,
-                &mut row_iter,
-                &mut cell_iter,
-            );
-            let joined = lines.join("\n");
-            if joined.contains("main.rs") && joined.contains("pty.rs") {
-                saw_candidates = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            saw_candidates,
-            "expected Tab on 'ls src/' to list completion candidates in output area"
-        );
-
-        pty.write_all(b"\x03exit\r");
-    }
-
-    #[test]
-    fn osc_prompt_tracker_detects_split_sequences() {
-        let mut tracker = OscPromptTracker::default();
-
-        // 1-byte chunk splits across BEL and ST terminators.
-        let mut signals = Vec::new();
-        let mut exit_codes = Vec::new();
-        for &b in b"hello\x1b]133;C\x07world\x1b]133;D;42\x1b\\\x1b]7;file://host/dir\x07\x1b]133;A\x1b\\" {
-            let batch = tracker.feed(&[b]);
-            if let Some(sig) = batch.prompt_signal {
-                signals.push(sig);
-            }
-            if let Some(code) = batch.exit_code {
-                exit_codes.push(code);
-            }
-        }
-        assert_eq!(
-            signals,
-            vec![
-                PromptSignal::CommandStarted,
-                PromptSignal::PromptReady,
-                PromptSignal::PromptReady,
-                PromptSignal::PromptReady,
-            ]
-        );
-        assert_eq!(exit_codes, vec![42]);
-
-        // Same-chunk start + finish preserves exit code even when followed by OSC 7 and 133;A.
-        let batch = tracker.feed(b"\x1b]133;C\x07fast\x1b]133;D;2\x07\x1b]7;file://h/d\x07\x1b]133;A\x07");
-        assert_eq!(batch.prompt_signal, Some(PromptSignal::PromptReady));
-        assert_eq!(batch.exit_code, Some(2));
-    }
-
-    #[test]
-    fn bash_command_running_state_tracks_execution_lifecycle() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-        let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("failed to spawn bash PTY");
-        let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-        let mut tracker = OscPromptTracker::default();
-        let mut raw_init = Vec::new();
-
-        // Wait for initial prompt readiness.
-        let init_deadline = Instant::now() + Duration::from_secs(6);
-        let mut initial_ready = false;
-        while Instant::now() < init_deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    raw_init.extend_from_slice(&bytes);
-                    if matches!(
-                        tracker.feed(&bytes).prompt_signal,
-                        Some(PromptSignal::PromptReady)
-                    ) {
-                        initial_ready = true;
-                    }
-                    terminal.vt_write(&bytes);
-                }
-            }
-            if initial_ready {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            initial_ready,
-            "expected initial PromptReady from bash; pwd={:?}; raw={:?}",
-            terminal.pwd(),
-            String::from_utf8_lossy(&raw_init)
-        );
-
-        // Run a command that does not change PWD and wait for output + PromptReady.
-        pty.write_all(b"sleep 0.35; echo RUN_DONE_42\r");
-        let cmd_deadline = Instant::now() + Duration::from_secs(6);
-        let mut saw_output = false;
-        let mut ready_after_output = false;
-        while Instant::now() < cmd_deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    let batch = tracker.feed(&bytes);
-                    terminal.vt_write(&bytes);
-                    if !saw_output {
-                        let lines = extract_visible_lines(
-                            &terminal,
-                            &mut render_state,
-                            &mut row_iter,
-                            &mut cell_iter,
-                        );
-                        if lines.iter().any(|l| l.contains("RUN_DONE_42")) {
-                            saw_output = true;
-                        }
-                    }
-                    if saw_output && matches!(batch.prompt_signal, Some(PromptSignal::PromptReady))
-                    {
-                        ready_after_output = true;
-                    }
-                }
-            }
-            if saw_output && ready_after_output {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        assert!(saw_output, "expected RUN_DONE_42 output from bash");
-        assert!(
-            ready_after_output,
-            "expected PromptReady signal after command finished without cd"
-        );
-        pty.write_all(b"exit\r");
-    }
-
-    #[test]
-    fn bash_nonzero_exit_code_marks_command_block_failed() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
-        let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-        let mut tracker = OscPromptTracker::default();
-        let mut blocks = CommandBlocks::default();
-
-        // Wait for initial prompt readiness.
-        let init_deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < init_deadline {
-            let mut ready = false;
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    if matches!(tracker.feed(&bytes).prompt_signal, Some(PromptSignal::PromptReady)) {
-                        ready = true;
-                    }
-                    terminal.vt_write(&bytes);
-                }
-            }
-            if ready {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        // Run a failing command and verify its exit code marks the block as failed.
-        blocks.record_start(&terminal, "false", PathBuf::from("."));
-        pty.write_all(b"false\r");
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut observed_code = None;
-        while Instant::now() < deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    let batch = tracker.feed(&bytes);
-                    if let Some(code) = batch.exit_code {
-                        blocks.finish_active_block(code);
-                        observed_code = Some(code);
-                    }
-                    terminal.vt_write(&bytes);
-                }
-            }
-            if observed_code.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        assert_eq!(observed_code, Some(1));
-        let resolved = blocks.resolve();
-        assert_eq!(resolved.len(), 1);
-        assert!(resolved[0].failed, "expected failed block for exit code 1");
-        pty.write_all(b"exit\r");
-    }
-
-    #[test]
-    fn new_tab_spawns_pty_in_same_directory() {
-        let sub_dir = std::env::current_dir().unwrap().join("src");
-        assert!(sub_dir.is_dir());
-
-        let mut tab = TerminalTab::new(1, 80, 24, sub_dir.clone(), None).unwrap();
-        assert_eq!(tab.current_cwd(), sub_dir);
-        assert_eq!(tab.tab_title(), "src");
-
-        let pty = PtySession::spawn_in_dir(80, 24, 9, 18, Some(&sub_dir), || {})
-            .expect("spawn bash PTY in subdirectory");
-        let writer = pty.writer_handle();
-        tab.terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut observed_pwd = String::new();
-        while Instant::now() < deadline {
-            while let Ok(ev) = pty.try_recv() {
-                if let PtyEvent::Output(bytes) = ev {
-                    tab.terminal.vt_write(&bytes);
-                }
-            }
-            if let Ok(pwd) = tab.terminal.pwd()
-                && !pwd.is_empty()
-            {
-                observed_pwd = pwd.to_owned();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        assert!(
-            observed_pwd.ends_with("/src"),
-            "expected new tab PTY to start in src directory, got OSC 7 pwd={observed_pwd:?}"
-        );
-        pty.write_all(b"exit\r");
-    }
-
-    #[test]
-    fn session_config_saves_and_restores_multiple_tabs_and_cwds() {
-        let root_dir = std::env::current_dir().unwrap();
-        let src_dir = root_dir.join("src");
-        let docs_dir = root_dir.join("docs");
-        assert!(src_dir.is_dir() && docs_dir.is_dir());
-
-        let saved = config::Config {
-            font_size: 17.0,
-            tabs: vec![
-                config::TabConfig {
-                    cwd: root_dir.to_string_lossy().into_owned(),
-                    title: None,
-                },
-                config::TabConfig {
-                    cwd: src_dir.to_string_lossy().into_owned(),
-                    title: Some("Backend".to_string()),
-                },
-                config::TabConfig {
-                    cwd: docs_dir.to_string_lossy().into_owned(),
-                    title: Some("Docs".to_string()),
-                },
-            ],
-            active_tab: 2,
-        };
-
-        let mut core = TerminalCore::new_with_config(saved.clone(), false).unwrap();
-        assert_eq!(core.tabs.len(), 3);
-        assert_eq!(core.active_tab, 2);
-        assert_eq!(core.base_font_size, 17.0);
-        assert_eq!(core.tabs[0].current_cwd(), root_dir);
-        assert_eq!(core.tabs[1].current_cwd(), src_dir);
-        assert_eq!(core.tabs[2].current_cwd(), docs_dir);
-        assert_eq!(core.tabs[0].tab_title(), dir_basename(&root_dir));
-        assert_eq!(core.tabs[1].tab_title(), "Backend");
-        assert_eq!(core.tabs[2].tab_title(), "Docs");
-
-        let snap = core.snapshot_config();
-        assert_eq!(snap, saved);
-
-        // Clearing a custom title resets back to the directory basename.
-        core.tabs[1].custom_title = None;
-        assert_eq!(core.tabs[1].tab_title(), "src");
-        assert_eq!(core.snapshot_config().tabs[1].title, None);
-    }
-
-    #[test]
-    fn load_window_icon_decodes_embedded_png() {
-        let (w, h, rgba) = load_window_icon().expect("embedded icon.png should decode");
-        assert_eq!(w, 512);
-        assert_eq!(h, 512);
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
-        // Corner pixel should be transparent and center pixel opaque.
-        assert_eq!(rgba[3], 0, "top-left corner should be transparent");
-        let center_alpha = rgba[((256 * 512 + 256) * 4 + 3) as usize];
-        assert_eq!(center_alpha, 255, "center pixel should be opaque");
-    }
-
-    #[test]
-    fn hover_resolves_clickable_directory_in_viewport() {
-        let mut core = TerminalCore::new().unwrap();
-        let cwd = core.active().current_cwd();
-        let tab = core.active_mut();
-        tab.blocks.record_start(&tab.terminal, "ls -la", cwd);
-        tab.terminal
-            .vt_write(b"ls -la\r\ndrwxr-xr-x 1 user 0 Nov 25 17:32 src\r\n-rw-r--r-- 1 user 344 Nov 25 17:08 Cargo.toml\r\n");
-
-        let bounds = BoundingBox::from_min_max(0.0, 0.0, 900.0, 500.0);
-        let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
-
-        // Row 0 is the command header -> not clickable.
-        assert!(core.resolve_hover(bounds, 1.0, cell_w * 1.0, cell_h * 0.5).is_none());
-
-        // Row 1 ends with "src" at columns 33..36 -> clickable directory.
-        let hover = core
-            .resolve_hover(bounds, 1.0, cell_w * 34.5, cell_h * 1.5)
-            .expect("hovering over 'src' should resolve");
-        assert_eq!(hover.row, 1);
-        assert_eq!(hover.start_col, 33);
-        assert_eq!(hover.end_col, 36);
-        assert_eq!(
-            hover.action,
-            click_action::ClickAction::RunCommand("cd src".to_owned())
-        );
-
-        // Row 2 ends with "Cargo.toml" (a text file) -> clickable to open sidebar.
-        let file_hover = core
-            .resolve_hover(bounds, 1.0, cell_w * 38.0, cell_h * 2.5)
-            .expect("hovering over 'Cargo.toml' should resolve");
-        assert_eq!(file_hover.row, 2);
-        assert_eq!(
-            file_hover.action,
-            click_action::ClickAction::OpenSidebar {
-                path: core.active().current_cwd().join("Cargo.toml"),
-                kind: click_action::SidebarKind::Text,
-            }
-        );
-
-        // Non-existent token ("drwxr-xr-x") is not clickable.
-        assert!(
-            core.resolve_hover(bounds, 1.0, cell_w * 2.0, cell_h * 1.5)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn resolve_file_at_cursor_resolves_files_and_ignores_headers_and_dirs() {
-        let mut core = TerminalCore::new().unwrap();
-        let cwd = core.active().current_cwd();
-        let tab = core.active_mut();
-        tab.blocks.record_start(&tab.terminal, "ls -la", cwd);
-        tab.terminal
-            .vt_write(b"ls -la\r\ndrwxr-xr-x 1 user 0 Nov 25 17:32 src\r\n-rw-r--r-- 1 user 344 Nov 25 17:08 Cargo.toml\r\n");
-
-        let bounds = BoundingBox::from_min_max(0.0, 0.0, 900.0, 500.0);
-        let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
-
-        // Row 0 is the command header -> None.
-        assert!(
-            core.resolve_file_at_cursor(bounds, 1.0, cell_w * 1.0, cell_h * 0.5)
-                .is_none()
-        );
-
-        // Row 1 ends with "src" (directory) -> None.
-        assert!(
-            core.resolve_file_at_cursor(bounds, 1.0, cell_w * 34.5, cell_h * 1.5)
-                .is_none()
-        );
-
-        // Row 2 ends with "Cargo.toml" (file) -> resolves.
-        let (row, resolved) = core
-            .resolve_file_at_cursor(bounds, 1.0, cell_w * 38.0, cell_h * 2.5)
-            .expect("right-clicking 'Cargo.toml' should resolve");
-        assert_eq!(row, 2);
-        assert_eq!(resolved.path, core.active().current_cwd().join("Cargo.toml"));
-        assert_eq!(resolved.sidebar_kind, Some(click_action::SidebarKind::Text));
-    }
-
-    #[test]
-    #[ignore]
-    fn generate_readme_screenshots() {
-        let out_dir = PathBuf::from("docs").join("screenshots");
-        std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
-
-        let width: i32 = 920;
-        let height: i32 = 560;
-        let scale: f32 = 1.0;
-
-        let render_png_with_sidebar = |core: &mut TerminalCore,
-                                       sidebar: Option<&sidebar::FileSidebarView>,
-                                       input_text: &str,
-                                       running: bool,
-                                       elapsed: f32,
-                                       file_name: &str| {
-            let mut surface = vg::surfaces::raster_n32_premul((width, height))
-                .expect("create Skia raster surface");
-            let canvas = surface.canvas();
-
-            let tab_h = 28.0 * scale;
-            let div_h = 22.0 * scale;
-            let input_h = 42.0 * scale;
-            let term_h = height as f32 - tab_h - div_h - input_h;
-
-            let summaries: Vec<tab_bar::TabSummary> = core
-                .tabs
-                .iter()
-                .map(|t| tab_bar::TabSummary {
-                    title: t.tab_title(),
-                    running: t.command_running,
-                })
-                .collect();
-            let tab_bar = tab_bar::TabBarView::new_for_render(summaries, core.active_tab);
-            tab_bar.draw_into(
-                canvas,
-                BoundingBox::from_min_max(0.0, 0.0, width as f32, tab_h),
-                scale,
-            );
-
-            let sidebar_w = if sidebar.is_some() {
-                (width as f32 * 0.42).round()
-            } else {
-                0.0
-            };
-            let term_w = width as f32 - sidebar_w;
-
-            core.draw_into(
-                canvas,
-                BoundingBox::from_min_max(0.0, tab_h, term_w, tab_h + term_h),
-                scale,
-            );
-
-            if let Some(sb) = sidebar {
-                sb.draw_into(
-                    canvas,
-                    BoundingBox::from_min_max(term_w, tab_h, width as f32, tab_h + term_h),
-                    scale,
-                );
-            }
-
-            let divider = input_bar::PromptDividerView::new_for_render(core.active().prompt_label());
-            divider.draw_into(
-                canvas,
-                BoundingBox::from_min_max(0.0, tab_h + term_h, width as f32, tab_h + term_h + div_h),
-                scale,
-            );
-
-            input_bar::TerminalInputView::draw_snapshot(
-                canvas,
-                BoundingBox::from_min_max(
-                    0.0,
-                    tab_h + term_h + div_h,
-                    width as f32,
-                    height as f32,
-                ),
-                scale,
-                input_text,
-                running,
-                elapsed,
-            );
-
-            let img = surface.image_snapshot();
-            let data = img
-                .encode(None, vg::EncodedImageFormat::PNG, None)
-                .expect("encode PNG");
-            std::fs::write(out_dir.join(file_name), data.as_bytes()).expect("write PNG");
-        };
-
-        let render_png = |core: &mut TerminalCore,
-                          input_text: &str,
-                          running: bool,
-                          elapsed: f32,
-                          file_name: &str| {
-            render_png_with_sidebar(core, None, input_text, running, elapsed, file_name);
-        };
-
-        let drain_until_ready = |tab: &mut TerminalTab, wait_for_cmd_done: bool| {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let mut saw_ready = false;
-            let mut saw_started = !wait_for_cmd_done;
-            while Instant::now() < deadline {
-                while let Some(Ok(ev)) = tab.pty.as_ref().map(PtySession::try_recv) {
-                    if let PtyEvent::Output(bytes) = ev {
-                        let osc = tab.osc_tracker.feed(&bytes);
-                        if let Some(code) = osc.exit_code {
-                            tab.blocks.finish_active_block(code);
-                        }
-                        if let Some(sig) = osc.prompt_signal {
-                            match sig {
-                                PromptSignal::CommandStarted => saw_started = true,
-                                PromptSignal::PromptReady if saw_started => saw_ready = true,
-                                _ => {}
-                            }
-                        }
-                        tab.terminal.vt_write(&bytes);
-                    }
-                }
-                if let Ok(pwd) = tab.terminal.pwd()
-                    && !pwd.is_empty()
-                {
-                    tab.last_pwd = pwd.to_owned();
-                }
-                if saw_ready {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-
-        let run_cmd = |core: &mut TerminalCore, cmd: &str| {
-            let tab = core.active_mut();
-            let cwd = tab.current_cwd();
-            tab.blocks.record_start(&tab.terminal, cmd, cwd);
-            let mut bytes = cmd.as_bytes().to_vec();
-            bytes.push(b'\r');
-            tab.write_pty(&bytes);
-            drain_until_ready(tab, true);
-        };
-
-        let mut core = TerminalCore::new().unwrap();
-        let cwd = core.active().current_cwd();
-        let pty = PtySession::spawn_in_dir(100, 26, 9, 18, Some(&cwd), || {}).unwrap();
-        let writer = pty.writer_handle();
-        core.active_mut()
-            .terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-        core.active_mut().pty = Some(pty);
-        core.resize_to_bounds(width as f32, 468.0, 9.0, 18.0);
-        drain_until_ready(core.active_mut(), false);
-
-        // 1. Overview: alternating command blocks, centered headers, divider + cwd, input bar
-        run_cmd(&mut core, "ls -la");
-        run_cmd(&mut core, "git log --oneline -n 6");
-        render_png(&mut core, "", false, 0.0, "overview-blocks.png");
-
-        // 1b. Ctrl-F search box with highlighted matches
-        let active_idx = core.active_tab;
-        core.search.open(&core.tabs[active_idx].terminal);
-        if let Some(y) = core.search.push_str("Nov 25", &core.tabs[active_idx].terminal) {
-            core.scroll_to_search_match(y);
-        }
-        render_png(&mut core, "", false, 0.0, "search-find.png");
-        core.search.close();
-        core.active_mut()
-            .terminal
-            .scroll_viewport(ScrollViewport::Bottom);
-
-        // 1c. Failed command (non-zero exit code) rendered in red
-        run_cmd(&mut core, "ls nonexistent_file");
-        render_png(&mut core, "", false, 0.0, "error-output.png");
-
-        // 2. Smart TAB completion popup
-        let tab_cwd = core.active().current_cwd();
-        if let completion::CompletionAction::ShowPopup(mut popup) =
-            completion::CompletionPopup::open("ls src/", 7, &tab_cwd)
-        {
-            popup.move_down();
-            core.active_mut().active_popup = Some(ActivePopup::Completion(popup));
-        }
-        render_png(&mut core, "ls src/", false, 0.0, "tab-completion.png");
-        core.active_mut().active_popup = None;
-
-        // 3. Ctrl-H history popup (scrolls to earlier command)
-        let entries: Vec<completion::HistoryEntry> = core
-            .active_mut()
-            .blocks
-            .resolve()
-            .into_iter()
-            .rev()
-            .map(|b| completion::HistoryEntry {
-                command: b.command,
-                start_y: b.start_y,
-            })
-            .collect();
-        if let Some(mut popup) = completion::HistoryPopup::new(entries) {
-            popup.move_down();
-            if let Some(sel) = popup.selected_entry() {
-                core.scroll_to_screen_y(sel.start_y);
-            }
-            core.active_mut().active_popup = Some(ActivePopup::History(popup));
-        }
-        render_png(&mut core, "", false, 0.0, "history-popup.png");
-        core.active_mut().active_popup = None;
-        core.active_mut()
-            .terminal
-            .scroll_viewport(ScrollViewport::Bottom);
-
-        // 4. Running command spinner
-        core.active_mut().command_running = true;
-        render_png(&mut core, "", true, 0.28, "running-spinner.png");
-        core.active_mut().command_running = false;
-
-        // 5. Multiple tabs (Ctrl-T -> new tab in same directory, then cd src)
-        let sub_cwd = core.active().current_cwd();
-        let mut tab2 = TerminalTab::new(1, core.cols, core.rows, sub_cwd.clone(), None).unwrap();
-        let pty2 = PtySession::spawn_in_dir(core.cols, core.rows, 9, 18, Some(&sub_cwd), || {})
-            .unwrap();
-        let writer2 = pty2.writer_handle();
-        tab2.terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer2.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
-        tab2.pty = Some(pty2);
-        drain_until_ready(&mut tab2, false);
-        core.tabs.push(tab2);
-        core.active_tab = 1;
-        run_cmd(&mut core, "cd src");
-        run_cmd(&mut core, "ls -la");
-        render_png(&mut core, "", false, 0.0, "multi-tab.png");
-
-        // 5b. Right-click file context menu on a file in ls -la output
-        let full_term_bounds = BoundingBox::from_min_max(0.0, 28.0, width as f32, 496.0);
-        let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
-        for row in 0..core.rows {
-            if let Some(cells) = extract_viewport_row_chars(&core.active().terminal, row) {
-                let line_str: String = cells.iter().collect();
-                let target_col = line_str.find("main.rs").or_else(|| line_str.find("fonts.rs"));
-                if let Some(col) = target_col
-                    && let Some((resolved_row, resolved)) = core.resolve_file_at_cursor(
-                        full_term_bounds,
-                        1.0,
-                        (col as f32 + 1.5) * cell_w,
-                        28.0 + (row as f32 + 0.5) * cell_h,
-                    )
-                {
-                    let mut menu = file_menu::FileContextMenu::new(
-                        resolved.path,
-                        resolved.sidebar_kind,
-                        (resolved_row, resolved.start_col, resolved.end_col),
-                        (resolved.start_col as f32 + 2.0) * cell_w,
-                        (resolved_row as f32 + 1.15) * cell_h,
-                    );
-                    menu.hovered = Some(0);
-                    core.file_menu = Some(menu);
-                    render_png(&mut core, "", false, 0.0, "file-context-menu.png");
-                    core.file_menu = None;
-                    break;
-                }
-            }
-        }
-
-        // 6. Clickable text file with syntax-highlighted resizable sidebar
-        let fonts_rs = core.active().current_cwd().join("fonts.rs");
-        let text_sidebar =
-            sidebar::FileSidebarView::new_for_render(&fonts_rs, click_action::SidebarKind::Text);
-        // Highlight "fonts.rs" in the terminal output to show hover feedback as well.
-        let term_bounds = BoundingBox::from_min_max(0.0, 28.0, (width as f32 * 0.58).round(), 496.0);
-        for row in 0..core.rows {
-            if let Some(cells) = extract_viewport_row_chars(&core.active().terminal, row) {
-                let line_str: String = cells.iter().collect();
-                if let Some(col) = line_str.find("fonts.rs") {
-                    core.hovered_link = core.resolve_hover(
-                        term_bounds,
-                        1.0,
-                        (col as f32 + 1.5) * cell_w,
-                        28.0 + (row as f32 + 0.5) * cell_h,
-                    );
-                    break;
-                }
-            }
-        }
-        render_png_with_sidebar(
-            &mut core,
-            Some(&text_sidebar),
-            "",
-            false,
-            0.0,
-            "sidebar-text.png",
-        );
-        core.hovered_link = None;
-
-        // 7. Clickable image file (prince-ega.png) in resizable right sidebar
-        let home_dir = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .unwrap_or_default();
-        let pics_dir = PathBuf::from(&home_dir).join("rust").join("eighty").join("pics");
-        let prince_png = pics_dir.join("prince-ega.png");
-        if prince_png.is_file() {
-            let mut tab3 = TerminalTab::new(2, core.cols, core.rows, pics_dir.clone(), None).unwrap();
-            let pty3 =
-                PtySession::spawn_in_dir(core.cols, core.rows, 9, 18, Some(&pics_dir), || {})
-                    .unwrap();
-            let writer3 = pty3.writer_handle();
-            tab3.terminal
-                .on_pty_write(move |_term, data| {
-                    if let Ok(mut w) = writer3.try_borrow_mut() {
-                        let _ = w.write_all(data);
-                        let _ = w.flush();
-                    }
-                })
-                .unwrap();
-            tab3.pty = Some(pty3);
-            drain_until_ready(&mut tab3, false);
-            core.tabs.push(tab3);
-            core.active_tab = 2;
-            run_cmd(&mut core, "ls -la");
-
-            let img_sidebar = sidebar::FileSidebarView::new_for_render(
-                &prince_png,
-                click_action::SidebarKind::Image,
-            );
-            for row in 0..core.rows {
-                if let Some(cells) = extract_viewport_row_chars(&core.active().terminal, row) {
-                    let line_str: String = cells.iter().collect();
-                    if let Some(col) = line_str.find("prince-ega.png") {
-                        core.hovered_link = core.resolve_hover(
-                            term_bounds,
-                            1.0,
-                            (col as f32 + 1.5) * cell_w,
-                            28.0 + (row as f32 + 0.5) * cell_h,
-                        );
-                        break;
-                    }
-                }
-            }
-            render_png_with_sidebar(
-                &mut core,
-                Some(&img_sidebar),
-                "",
-                false,
-                0.0,
-                "sidebar-image.png",
-            );
-            core.hovered_link = None;
-        }
-
-        // 8. Cropped tab title area with right-click Rename context menu
-        render_tab_rename_screenshot(&out_dir);
-
-        for tab in &core.tabs {
-            tab.write_pty(b"exit\r");
-        }
-    }
-
-    fn render_tab_rename_screenshot(out_dir: &std::path::Path) {
-        let width: i32 = 620;
-        let height: i32 = 84;
-        let scale: f32 = 1.0;
-        let tab_h = 28.0 * scale;
-
-        let mut surface = vg::surfaces::raster_n32_premul((width, height))
-            .expect("create Skia raster surface");
-        let canvas = surface.canvas();
-
-        // Fill terminal area below the tab bar with the standard Catppuccin Mocha background.
-        let mut bg_paint = vg::Paint::default();
-        bg_paint.set_style(vg::PaintStyle::Fill);
-        bg_paint.set_color(vg::Color::from_rgb(
-            EVEN_BLOCK_BG.r,
-            EVEN_BLOCK_BG.g,
-            EVEN_BLOCK_BG.b,
-        ));
-        canvas.draw_rect(
-            vg::Rect::from_xywh(0.0, 0.0, width as f32, height as f32),
-            &bg_paint,
-        );
-
-        let tabs = vec![
-            tab_bar::TabSummary {
-                title: "Backend".to_string(),
-                running: false,
-            },
-            tab_bar::TabSummary {
-                title: "src".to_string(),
-                running: false,
-            },
-            tab_bar::TabSummary {
-                title: "docs".to_string(),
-                running: false,
-            },
-        ];
-        let tab_bar = tab_bar::TabBarView::new_for_render(tabs, 1);
-        tab_bar.draw_into(
-            canvas,
-            BoundingBox::from_min_max(0.0, 0.0, width as f32, tab_h),
-            scale,
-        );
-
-        let ui_font = fonts::UiFont::load();
-        let mut menu = tab_bar::TabContextMenu::new(1, 224.0);
-        menu.hovered = true;
-        menu.draw(
-            canvas,
-            BoundingBox::from_min_max(0.0, tab_h, width as f32, height as f32),
-            scale,
-            &ui_font,
-        );
-
-        let img = surface.image_snapshot();
-        let data = img
-            .encode(None, vg::EncodedImageFormat::PNG, None)
-            .expect("encode PNG");
-        std::fs::write(out_dir.join("tab-rename-menu.png"), data.as_bytes())
-            .expect("write PNG");
-    }
-
-    #[test]
-    #[ignore]
-    fn generate_tab_rename_screenshot() {
-        let out_dir = PathBuf::from("docs").join("screenshots");
-        std::fs::create_dir_all(&out_dir).expect("create docs/screenshots");
-        render_tab_rename_screenshot(&out_dir);
-    }
-
-    #[test]
-    fn selection_drag_x_preserves_cell_position_with_fractional_widths() {
-        for cell_w in [8.4_f32, 8.6] {
-            let geometry_cell_w = cell_w.round() as u32;
-            for col in [0.0_f32, 10.0, 100.0] {
-                for fraction in [0.25_f32, 0.75] {
-                    let x = (col + fraction) * cell_w;
-                    let actual = selection_drag_x(x, cell_w, geometry_cell_w);
-                    let expected = f64::from(col + fraction) * f64::from(geometry_cell_w);
-                    assert!((actual - expected).abs() < 0.001);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn terminal_selection_gesture_and_copy_text() {
-        let mut core = TerminalCore::new().unwrap();
-        let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
-        let bounds = BoundingBox {
-            x: 0.0,
-            y: 0.0,
-            w: 40.0 * cell_w,
-            h: 10.0 * cell_h,
-        };
-        core.resize_to_bounds(bounds.w, bounds.h, cell_w, cell_h);
-
-        core.active_mut()
-            .terminal
-            .vt_write(b"hello worldfoo\r\nsecond line   \r\n");
-
-        // Drag selection across "hello world"
-        core.begin_selection_press(bounds, 1.0, cell_w * 0.5, cell_h * 0.5, 1);
-        core.update_selection_drag(bounds, 1.0, cell_w * 10.25, cell_h * 0.5, false);
-        assert_eq!(core.active().selected_text().as_deref(), Some("hello worl"));
-        core.update_selection_drag(bounds, 1.0, cell_w * 10.75, cell_h * 0.5, false);
-        assert!(core.finish_selection_release(bounds, 1.0, cell_w * 10.75, cell_h * 0.5).is_none());
-        assert_eq!(core.active().selected_text().as_deref(), Some("hello world"));
-
-        // RenderState exposes row.selection() on the selected row
-        {
-            let active_idx = core.active_tab;
-            let snapshot = core.render_state.update(&core.tabs[active_idx].terminal).unwrap();
-            let mut rows = core.row_iter.update(&snapshot).unwrap();
-            let first_row = rows.next().unwrap();
-            let sel = first_row.selection().unwrap().expect("expected row selection");
-            assert_eq!(sel.start_x, 0);
-            assert_eq!(sel.end_x, 10);
-        }
-
-        // Double-click word selection on "second"
-        core.begin_selection_press(bounds, 1.0, cell_w * 2.5, cell_h * 1.5, 2);
-        let _ = core.finish_selection_release(bounds, 1.0, cell_w * 2.5, cell_h * 1.5);
-        assert_eq!(core.active().selected_text().as_deref(), Some("second"));
-
-        // Triple-click line selection on row 1 (trimmed trailing spaces)
-        core.begin_selection_press(bounds, 1.0, cell_w * 2.5, cell_h * 1.5, 3);
-        let _ = core.finish_selection_release(bounds, 1.0, cell_w * 2.5, cell_h * 1.5);
-        assert_eq!(
-            core.active().selected_text().as_deref(),
-            Some("second line")
-        );
-
-        // Select all & clear
-        let all = core.active().terminal.select_all().unwrap().unwrap();
-        core.active().terminal.set_selection(Some(&all)).unwrap();
-        assert_eq!(
-            core.active().selected_text().as_deref(),
-            Some("hello worldfoo\nsecond line")
-        );
-        core.active_mut().clear_selection();
-        assert!(!core.active().has_selection());
-    }
-
-    #[test]
-    fn terminal_drag_across_link_cancels_pending_click_action() {
-        let mut core = TerminalCore::new().unwrap();
-        let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
-        let bounds = BoundingBox {
-            x: 0.0,
-            y: 0.0,
-            w: 60.0 * cell_w,
-            h: 10.0 * cell_h,
-        };
-        core.resize_to_bounds(bounds.w, bounds.h, cell_w, cell_h);
-
-        core.active_mut().terminal.vt_write(b"open src/main.rs now\r\n");
-        let start_x = cell_w * 6.5;
-        let mid_y = cell_h * 0.5;
-        let hover = core
-            .resolve_hover(bounds, 1.0, start_x, mid_y)
-            .expect("src/main.rs should resolve as clickable link");
-
-        // Stationary click preserves pending action
-        core.active_mut().pending_click_action = Some((start_x, mid_y, hover.action.clone()));
-        core.begin_selection_press(bounds, 1.0, start_x, mid_y, 1);
-        core.update_selection_drag(bounds, 1.0, start_x + 1.0, mid_y, false);
-        let fired = core.finish_selection_release(bounds, 1.0, start_x + 1.0, mid_y);
-        assert_eq!(fired, Some(hover.action.clone()));
-
-        // Dragging >= 3px cancels pending action and produces text selection
-        core.active_mut().pending_click_action = Some((start_x, mid_y, hover.action));
-        core.begin_selection_press(bounds, 1.0, start_x, mid_y, 1);
-        core.update_selection_drag(bounds, 1.0, start_x + cell_w * 6.0, mid_y, false);
-        assert!(core.active().pending_click_action.is_none());
-        let fired_after_drag =
-            core.finish_selection_release(bounds, 1.0, start_x + cell_w * 6.0, mid_y);
-        assert_eq!(fired_after_drag, None);
-        assert!(core.active().selected_text().is_some());
-    }
 }

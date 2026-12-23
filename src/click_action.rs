@@ -12,6 +12,7 @@ const TEXT_SNIFF_BYTES: usize = 8 * 1024;
 /// [`ClickHandler`] implementation registered in [`ClickRouter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickTarget {
+    Url(String),
     Directory(PathBuf),
     TextFile(PathBuf),
     ImageFile(PathBuf),
@@ -27,6 +28,8 @@ pub enum SidebarKind {
 /// An action to perform when a [`ClickTarget`] is clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickAction {
+    /// Open an HTTP/HTTPS URL in the system default browser.
+    OpenUrl(String),
     /// Submit a shell command to the active terminal tab.
     RunCommand(String),
     /// Open the right-hand viewer sidebar displaying the given file.
@@ -95,6 +98,18 @@ pub trait ClickHandler {
     fn handle(&self, target: &ClickTarget, ctx: &ClickContext<'_>) -> Option<ClickAction>;
 }
 
+/// Handles clicks on HTTP/HTTPS URLs by opening them in the system default browser.
+pub struct UrlClickHandler;
+
+impl ClickHandler for UrlClickHandler {
+    fn handle(&self, target: &ClickTarget, _ctx: &ClickContext<'_>) -> Option<ClickAction> {
+        let ClickTarget::Url(url) = target else {
+            return None;
+        };
+        Some(ClickAction::OpenUrl(url.clone()))
+    }
+}
+
 /// Handles clicks on directories by `cd`-ing into them.
 pub struct DirectoryClickHandler;
 
@@ -157,6 +172,7 @@ impl ClickRouter {
         let mut router = Self {
             handlers: Vec::new(),
         };
+        router.register(UrlClickHandler);
         router.register(DirectoryClickHandler);
         router.register(ImageFileClickHandler);
         router.register(TextFileClickHandler);
@@ -176,6 +192,24 @@ impl ClickRouter {
         base_dir: &Path,
         active_cwd: &Path,
     ) -> Option<ResolvedClick> {
+        if let Some((start_col, end_col, url)) = extract_url_at_col(row_cells, col) {
+            let target = ClickTarget::Url(url);
+            let ClickTarget::Url(ref raw_token) = target else {
+                unreachable!()
+            };
+            let ctx = ClickContext {
+                active_cwd,
+                raw_token,
+            };
+            let action = self.handlers.iter().find_map(|h| h.handle(&target, &ctx))?;
+            return Some(ResolvedClick {
+                start_col: start_col as u16,
+                end_col: end_col as u16,
+                target,
+                action,
+            });
+        }
+
         let (start_col, end_col, token) = extract_token_at_col(row_cells, col)?;
         let target = classify_token(&token, base_dir)?;
         let ctx = ClickContext {
@@ -192,9 +226,183 @@ impl ClickRouter {
     }
 }
 
+/// Extract an HTTP/HTTPS URL span covering `col`, trimming surrounding delimiters
+/// and unbalanced trailing punctuation while preserving balanced parentheses and IPv6 brackets.
+pub(crate) fn extract_url_at_col(row_cells: &[char], col: usize) -> Option<(usize, usize, String)> {
+    if col >= row_cells.len() || row_cells[col].is_whitespace() {
+        return None;
+    }
+
+    let mut tok_start = col;
+    while tok_start > 0 && !row_cells[tok_start - 1].is_whitespace() {
+        tok_start -= 1;
+    }
+
+    let mut tok_end = col + 1;
+    while tok_end < row_cells.len() && !row_cells[tok_end].is_whitespace() {
+        tok_end += 1;
+    }
+
+    let mut url_start = None;
+    for i in tok_start..=col {
+        if matches_scheme_at(&row_cells[..tok_end], i) {
+            url_start = Some(i);
+        }
+    }
+    let url_start = url_start?;
+
+    let mut url_end = url_start;
+    while url_end < tok_end
+        && !matches!(row_cells[url_end], '"' | '\'' | '`' | '<' | '>' | '{' | '}')
+    {
+        url_end += 1;
+    }
+
+    while url_end > url_start {
+        let last = row_cells[url_end - 1];
+        match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' | '>' | '}' => {
+                url_end -= 1;
+            }
+            ')' => {
+                let slice = &row_cells[url_start..url_end];
+                let open = slice.iter().filter(|&&c| c == '(').count();
+                let close = slice.iter().filter(|&&c| c == ')').count();
+                if close > open {
+                    url_end -= 1;
+                } else {
+                    break;
+                }
+            }
+            ']' => {
+                let slice = &row_cells[url_start..url_end];
+                let open = slice.iter().filter(|&&c| c == '[').count();
+                let close = slice.iter().filter(|&&c| c == ']').count();
+                if close > open {
+                    url_end -= 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if col < url_start || col >= url_end {
+        return None;
+    }
+
+    let url: String = row_cells[url_start..url_end].iter().collect();
+    if !is_http_url(&url) {
+        return None;
+    }
+
+    Some((url_start, url_end, url))
+}
+
+fn matches_scheme_at(cells: &[char], idx: usize) -> bool {
+    let rest = &cells[idx..];
+    matches_ascii_prefix(rest, "http://") || matches_ascii_prefix(rest, "https://")
+}
+
+fn matches_ascii_prefix(cells: &[char], prefix: &str) -> bool {
+    let pb = prefix.as_bytes();
+    cells.len() >= pb.len()
+        && cells
+            .iter()
+            .zip(pb.iter())
+            .all(|(&c, &b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
+}
+
+fn is_http_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let rest = if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else {
+        return false;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.is_empty()
+        && !host
+            .bytes()
+            .next()
+            .is_some_and(|b| matches!(b, b'/' | b'?' | b'#' | b'.' | b':'))
+}
+
+/// Open an HTTP/HTTPS URL in the system default web browser.
+pub fn open_url_in_browser(url: &str) {
+    if !is_http_url(url) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `op` and `target` are valid NUL-terminated UTF-16 buffers that
+        // live for the entire synchronous `ShellExecuteW` call.
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_err()
+        {
+            let _ = std::process::Command::new("gio")
+                .arg("open")
+                .arg(url)
+                .spawn();
+        }
+    }
+}
+
 /// Extract the non-whitespace token covering `col`, trimming common surrounding delimiters
 /// while preserving the exact cell column span `[start_col, end_col)`.
-fn extract_token_at_col(row_cells: &[char], col: usize) -> Option<(usize, usize, String)> {
+pub(crate) fn extract_token_at_col(row_cells: &[char], col: usize) -> Option<(usize, usize, String)> {
     if col >= row_cells.len() || row_cells[col].is_whitespace() {
         return None;
     }
@@ -347,7 +555,7 @@ fn current_home_dir() -> Option<String> {
         .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
 }
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     let is_safe_unquoted = !arg.is_empty()
         && arg.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '+' | '@')
@@ -356,133 +564,5 @@ fn shell_quote(arg: &str) -> String {
         arg.to_owned()
     } else {
         format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_token_trims_delimiters_and_tracks_columns() {
-        let line = "drwxr-xr-x 1 user 0 Nov 25 17:32 src  (docs),";
-        let row: Vec<char> = line.chars().collect();
-        let src_col = line.find("src").unwrap();
-        let (s, e, tok) = extract_token_at_col(&row, src_col).unwrap();
-        assert_eq!(tok, "src");
-        assert_eq!(&row[s..e], &['s', 'r', 'c']);
-
-        let docs_col = line.find("docs").unwrap() + 1;
-        let (ds, de, dtok) = extract_token_at_col(&row, docs_col).unwrap();
-        assert_eq!(dtok, "docs");
-        assert_eq!(&row[ds..de], &['d', 'o', 'c', 's']);
-
-        // Clicking on whitespace returns None.
-        assert!(extract_token_at_col(&row, src_col - 1).is_none());
-    }
-
-    #[test]
-    fn router_resolves_directories_and_ignores_files_and_dot() {
-        let cwd = std::env::current_dir().unwrap();
-        let router = ClickRouter::with_defaults();
-
-        // Directory in ls -la output -> cd src
-        let row: Vec<char> = "drwxr-xr-x 1 user 0 Nov 25 17:32 src".chars().collect();
-        let col = row.len() - 1;
-        let resolved = router
-            .resolve_at_col(&row, col, &cwd, &cwd)
-            .expect("src should be clickable");
-        assert_eq!(resolved.action, ClickAction::RunCommand("cd src".to_owned()));
-        assert_eq!(resolved.start_col, (row.len() - 3) as u16);
-        assert_eq!(resolved.end_col, row.len() as u16);
-
-        // Parent directory '..' -> cd ..
-        let parent_row: Vec<char> = "drwxr-xr-x 1 user 0 Nov 25 17:32 ..".chars().collect();
-        let parent_res = router
-            .resolve_at_col(&parent_row, parent_row.len() - 1, &cwd, &cwd)
-            .expect(".. should be clickable");
-        assert_eq!(
-            parent_res.action,
-            ClickAction::RunCommand("cd ..".to_owned())
-        );
-
-        // Bare '.' is ignored.
-        let dot_row: Vec<char> = "drwxr-xr-x 1 user 0 Nov 25 17:32 .".chars().collect();
-        assert!(router.resolve_at_col(&dot_row, dot_row.len() - 1, &cwd, &cwd).is_none());
-
-        // Text file -> OpenSidebar (Text).
-        let file_row: Vec<char> = "-rw-r--r-- 1 user 344 Nov 25 17:08 Cargo.toml".chars().collect();
-        let file_res = router
-            .resolve_at_col(&file_row, file_row.len() - 1, &cwd, &cwd)
-            .expect("Cargo.toml should be clickable as a text file");
-        assert_eq!(
-            file_res.action,
-            ClickAction::OpenSidebar {
-                path: cwd.join("Cargo.toml"),
-                kind: SidebarKind::Text,
-            }
-        );
-
-        // PNG image -> OpenSidebar (Image).
-        let png_path = cwd.join("docs/screenshots/overview-blocks.png");
-        if png_path.is_file() {
-            let png_row: Vec<char> = "docs/screenshots/overview-blocks.png".chars().collect();
-            let png_res = router
-                .resolve_at_col(&png_row, 5, &cwd, &cwd)
-                .expect("PNG image should be clickable");
-            assert_eq!(
-                png_res.action,
-                ClickAction::OpenSidebar {
-                    path: png_path,
-                    kind: SidebarKind::Image,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn shell_quote_handles_spaces_and_quotes() {
-        assert_eq!(shell_quote("src/sub_dir"), "src/sub_dir");
-        assert_eq!(shell_quote("my folder"), "'my folder'");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-    }
-
-    #[test]
-    fn resolve_file_at_col_handles_text_image_binary_and_skips_dirs() {
-        let cwd = std::env::current_dir().unwrap();
-
-        // Text file -> SidebarKind::Text
-        let text_row: Vec<char> = "-rw-r--r-- 1 user 344 Nov 25 17:08 Cargo.toml".chars().collect();
-        let text_res = resolve_file_at_col(&text_row, text_row.len() - 1, &cwd)
-            .expect("Cargo.toml should resolve as a file");
-        assert_eq!(text_res.path, cwd.join("Cargo.toml"));
-        assert_eq!(text_res.sidebar_kind, Some(SidebarKind::Text));
-
-        // Image file -> SidebarKind::Image
-        let png_path = cwd.join("docs/screenshots/overview-blocks.png");
-        if png_path.is_file() {
-            let png_row: Vec<char> = "docs/screenshots/overview-blocks.png".chars().collect();
-            let png_res = resolve_file_at_col(&png_row, 5, &cwd)
-                .expect("PNG image should resolve as a file");
-            assert_eq!(png_res.path, png_path);
-            assert_eq!(png_res.sidebar_kind, Some(SidebarKind::Image));
-        }
-
-        // Binary file (NUL bytes) -> sidebar_kind is None, still resolves as a file
-        let bin_path = std::env::temp_dir().join("newterm_test_binary_file.bin");
-        std::fs::write(&bin_path, b"\x00\x01\x02\x03BIN").unwrap();
-        let bin_str = bin_path.to_string_lossy().into_owned();
-        let bin_row: Vec<char> = bin_str.chars().collect();
-        let bin_res = resolve_file_at_col(&bin_row, 0, &cwd)
-            .expect("binary file should resolve for right-click menu");
-        assert_eq!(bin_res.path, bin_path);
-        assert_eq!(bin_res.sidebar_kind, None);
-        let _ = std::fs::remove_file(&bin_path);
-
-        // Directories and '.' are ignored.
-        let dir_row: Vec<char> = "drwxr-xr-x 1 user 0 Nov 25 17:32 src".chars().collect();
-        assert!(resolve_file_at_col(&dir_row, dir_row.len() - 1, &cwd).is_none());
-        let dot_row: Vec<char> = "drwxr-xr-x 1 user 0 Nov 25 17:32 .".chars().collect();
-        assert!(resolve_file_at_col(&dot_row, dot_row.len() - 1, &cwd).is_none());
     }
 }

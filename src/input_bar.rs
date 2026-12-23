@@ -54,7 +54,7 @@ fn current_home_dir() -> Option<String> {
         .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
 }
 
-fn shorten_home_path(raw_path: &str, home: Option<&str>) -> String {
+pub(crate) fn shorten_home_path(raw_path: &str, home: Option<&str>) -> String {
     let norm_path = normalize_path(raw_path);
     if let Some(home_dir) = home {
         let norm_home = normalize_path(home_dir);
@@ -1297,7 +1297,7 @@ fn input_bar_text_metrics(
     (regular, cell_h, baseline, text_x, text_avail_w, scroll_x)
 }
 
-fn byte_index_at_x(text: &str, font: &vg::Font, local_x: f32) -> usize {
+pub(crate) fn byte_index_at_x(text: &str, font: &vg::Font, local_x: f32) -> usize {
     if text.is_empty() || local_x <= 0.0 {
         return 0;
     }
@@ -1440,7 +1440,7 @@ fn spinner_dot_intensity(dot_idx: usize, dot_count: usize, elapsed_secs: f32) ->
     (1.0 - dist / dot_count as f32).clamp(0.0, 1.0).powf(2.0)
 }
 
-fn spinner_dot_alpha(dot_idx: usize, dot_count: usize, elapsed_secs: f32) -> u8 {
+pub(crate) fn spinner_dot_alpha(dot_idx: usize, dot_count: usize, elapsed_secs: f32) -> u8 {
     let intensity = spinner_dot_intensity(dot_idx, dot_count, elapsed_secs);
     (45.0 + intensity * 210.0).round() as u8
 }
@@ -1468,193 +1468,5 @@ fn draw_busy_spinner(
         let dot_r = (1.15 + intensity) * scale;
         paint.set_color(vg::Color::from_argb(alpha, 0x89, 0xB4, 0xFA));
         canvas.draw_circle((dx, dy), dot_r, &paint);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        InputBuffer, MonoFonts, byte_index_at_x, format_prompt_from_pwd, shorten_home_path,
-        spinner_dot_alpha,
-    };
-
-    #[test]
-    fn input_buffer_editing_and_utf8() {
-        let mut buf = InputBuffer::new();
-        buf.insert_char('l');
-        buf.insert_char('s');
-        buf.insert_char(' ');
-        buf.insert_char('é');
-        assert_eq!(buf.text(), "ls é");
-
-        buf.move_left();
-        buf.insert_char('-');
-        assert_eq!(buf.text(), "ls -é");
-
-        buf.backspace();
-        assert_eq!(buf.text(), "ls é");
-
-        buf.move_home();
-        buf.delete();
-        assert_eq!(buf.text(), "s é");
-
-        buf.move_end();
-        buf.delete_prev_word();
-        assert_eq!(buf.text(), "s ");
-    }
-
-    #[test]
-    fn input_buffer_history_and_draft_preservation() {
-        let mut buf = InputBuffer::new();
-        buf.insert_str("echo one");
-        assert_eq!(buf.submit(), "echo one");
-        buf.insert_str("pwd");
-        assert_eq!(buf.submit(), "pwd");
-        assert!(buf.is_empty());
-
-        buf.insert_str("draft");
-        buf.history_prev();
-        assert_eq!(buf.text(), "pwd");
-        buf.history_prev();
-        assert_eq!(buf.text(), "echo one");
-        buf.history_next();
-        assert_eq!(buf.text(), "pwd");
-        buf.history_next();
-        assert_eq!(buf.text(), "draft");
-    }
-
-    #[test]
-    fn input_buffer_line_clear_shortcuts() {
-        let mut buf = InputBuffer::new();
-        buf.insert_str("alpha\nbeta\rgamma");
-        assert_eq!(buf.text(), "alpha beta gamma");
-
-        buf.move_home();
-        for _ in 0..6 {
-            buf.move_right();
-        }
-        buf.clear_before_cursor();
-        assert_eq!(buf.text(), "beta gamma");
-
-        for _ in 0..4 {
-            buf.move_right();
-        }
-        buf.clear_after_cursor();
-        assert_eq!(buf.text(), "beta");
-    }
-
-    #[test]
-    fn prompt_formatting_and_osc7_decoding() {
-        assert_eq!(
-            shorten_home_path("/c/Users/cedri/rust/tty", Some(r"C:\Users\cedri")),
-            "~/rust/tty"
-        );
-        assert_eq!(
-            shorten_home_path("/home/alice/work", Some("/home/alice")),
-            "~/work"
-        );
-        assert_eq!(
-            format_prompt_from_pwd("file://Zenbook2/c/Program%20Files/Git").as_deref(),
-            Some("C:/Program Files/Git")
-        );
-    }
-
-    #[test]
-    fn input_buffer_sync_completed_line() {
-        let mut buf = InputBuffer::new();
-        buf.set_text_and_cursor_chars("ls Cargo.toml ".to_owned(), 14);
-        assert_eq!(buf.text(), "ls Cargo.toml ");
-        assert_eq!(buf.cursor(), "ls Cargo.toml ".len());
-
-        buf.set_text_and_cursor_chars("echo café".to_owned(), 7);
-        assert_eq!(buf.cursor(), "echo ca".len());
-
-        buf.set_text_and_cursor_chars("abc".to_owned(), 99);
-        assert_eq!(buf.cursor(), 3);
-    }
-
-    #[test]
-    fn spinner_dot_alpha_advances_and_bounds() {
-        let dots_t0: Vec<u8> = (0..8).map(|i| spinner_dot_alpha(i, 8, 0.0)).collect();
-        let dots_t1: Vec<u8> = (0..8).map(|i| spinner_dot_alpha(i, 8, 0.2)).collect();
-        assert_ne!(dots_t0, dots_t1);
-        assert_eq!(dots_t0[0], 255);
-        for alpha in dots_t0.into_iter().chain(dots_t1) {
-            assert!((45..=255).contains(&alpha));
-        }
-    }
-
-    #[test]
-    fn input_buffer_selection_copy_cut_and_replace() {
-        let mut buf = InputBuffer::new();
-        buf.insert_str("cargo test --release");
-        assert_eq!(buf.selected_text(), None);
-
-        // Shift+Left selects "release" (7 chars)
-        for _ in 0..7 {
-            buf.select_left();
-        }
-        assert_eq!(buf.selected_text(), Some("release"));
-
-        // Cut selection
-        assert_eq!(buf.cut_selection().as_deref(), Some("release"));
-        assert_eq!(buf.text(), "cargo test --");
-        assert_eq!(buf.selected_text(), None);
-
-        // Typing replaces selection
-        buf.move_home();
-        buf.move_word_right(true);
-        assert_eq!(buf.selected_text(), Some("cargo"));
-        buf.insert_char('x');
-        assert_eq!(buf.text(), "x test --");
-        assert_eq!(buf.selected_text(), None);
-
-        // Select word at position
-        buf.select_word_at(3);
-        assert_eq!(buf.selected_text(), Some("test"));
-
-        // Left/Right collapses active selection to its edges
-        buf.move_left();
-        assert_eq!(buf.selected_text(), None);
-        assert_eq!(buf.cursor(), 2);
-
-        buf.select_word_at(3);
-        buf.move_right();
-        assert_eq!(buf.selected_text(), None);
-        assert_eq!(buf.cursor(), 6);
-
-        // Select home / end + delete/backspace
-        buf.select_end();
-        assert_eq!(buf.selected_text(), Some(" --"));
-        buf.backspace();
-        assert_eq!(buf.text(), "x test");
-
-        buf.select_home();
-        assert_eq!(buf.selected_text(), Some("x test"));
-        buf.delete();
-        assert_eq!(buf.text(), "");
-
-        // Select all & clear
-        buf.insert_str("git status");
-        buf.select_all();
-        assert_eq!(buf.selected_text(), Some("git status"));
-        buf.move_word_left(false);
-        assert_eq!(buf.selected_text(), None);
-        assert_eq!(buf.cursor(), 4);
-    }
-
-    #[test]
-    fn byte_index_at_x_maps_click_positions() {
-        let fonts = MonoFonts::load();
-        let (font, _, _, _, _, _, _) = fonts.fonts_for_size(15.0);
-        let text = "echo café ok";
-        assert_eq!(byte_index_at_x(text, &font, -10.0), 0);
-        assert_eq!(byte_index_at_x(text, &font, 0.0), 0);
-        let mid_w = font.measure_str("echo ca", None).0;
-        let mid_idx = byte_index_at_x(text, &font, mid_w);
-        assert!(text.is_char_boundary(mid_idx));
-        assert_eq!(&text[..mid_idx], "echo ca");
-        let far_idx = byte_index_at_x(text, &font, 10_000.0);
-        assert_eq!(far_idx, text.len());
     }
 }

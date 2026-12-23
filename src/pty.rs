@@ -16,18 +16,11 @@ pub enum PtyEvent {
     Exited,
 }
 
-/// Locate a usable `bash` executable.
+/// Locate a usable `bash` executable without consulting `NEWTERM_SHELL`.
 ///
-/// Respects `NEWTERM_SHELL` when set. On Windows, prefers Git Bash / MSYS2 bash
-/// before falling back to `"bash"` so the broken WSL shim on `PATH` does not
-/// intercept launches.
-pub fn find_bash() -> PathBuf {
-    if let Ok(shell) = std::env::var("NEWTERM_SHELL")
-        && !shell.trim().is_empty()
-    {
-        return PathBuf::from(shell);
-    }
-
+/// On Windows, prefers Git Bash / MSYS2 bash before falling back to `"bash"` so
+/// the broken WSL shim on `PATH` does not intercept launches.
+pub fn find_bash_executable() -> PathBuf {
     #[cfg(windows)]
     {
         let candidates = [
@@ -71,6 +64,51 @@ pub fn find_bash() -> PathBuf {
     }
 }
 
+/// Locate an installed PowerShell executable (`pwsh` or Windows PowerShell).
+pub fn find_powershell() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let candidates = [
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ];
+        for path in candidates {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(found) = find_in_path(&["pwsh.exe", "powershell.exe"]) {
+            return Some(found);
+        }
+        Some(PathBuf::from("powershell.exe"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        for path in ["/usr/bin/pwsh", "/usr/local/bin/pwsh", "/opt/homebrew/bin/pwsh"] {
+            let candidate = PathBuf::from(path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        find_in_path(&["pwsh"])
+    }
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Active pseudo-terminal session hosting an interactive `bash` child process.
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
@@ -94,14 +132,29 @@ impl PtySession {
         Self::spawn_in_dir(cols, rows, cell_w_px, cell_h_px, None, on_event)
     }
 
-    /// Spawn an interactive `bash` session in the specified working directory (falling back
+    /// Spawn an interactive shell session in the specified working directory (falling back
     /// to the process's current directory when `cwd` is `None`).
+    #[cfg(test)]
     pub fn spawn_in_dir(
         cols: u16,
         rows: u16,
         cell_w_px: u16,
         cell_h_px: u16,
         cwd: Option<&std::path::Path>,
+        on_event: impl FnMut() + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_shell(cols, rows, cell_w_px, cell_h_px, cwd, None, on_event)
+    }
+
+    /// Spawn an interactive shell session using `shell` (overridden by `NEWTERM_SHELL` when set,
+    /// or falling back to `find_bash_executable()`).
+    pub fn spawn_with_shell(
+        cols: u16,
+        rows: u16,
+        cell_w_px: u16,
+        cell_h_px: u16,
+        cwd: Option<&std::path::Path>,
+        shell: Option<&std::path::Path>,
         on_event: impl FnMut() + Send + 'static,
     ) -> anyhow::Result<Self> {
         let pty_system = native_pty_system();
@@ -114,15 +167,33 @@ impl PtySession {
             })
             .context("failed to open PTY")?;
 
-        let bash_path = find_bash();
-        let mut cmd = CommandBuilder::new(&bash_path);
-        if is_bash_executable(&bash_path)
-            && let Some(rcfile) = write_bash_rcfile()
+        let shell_path = if let Ok(env_shell) = std::env::var("NEWTERM_SHELL")
+            && !env_shell.trim().is_empty()
         {
-            cmd.arg("--rcfile");
-            cmd.arg(rcfile.to_string_lossy().replace('\\', "/"));
+            PathBuf::from(env_shell)
+        } else if let Some(explicit) = shell
+            && !explicit.as_os_str().is_empty()
+        {
+            explicit.to_path_buf()
+        } else {
+            find_bash_executable()
+        };
+
+        let mut cmd = CommandBuilder::new(&shell_path);
+        if is_bash_executable(&shell_path) {
+            if let Some(rcfile) = write_bash_rcfile() {
+                cmd.arg("--rcfile");
+                cmd.arg(rcfile.to_string_lossy().replace('\\', "/"));
+            }
+            cmd.arg("-i");
+        } else if is_powershell_executable(&shell_path) {
+            cmd.arg("-NoLogo");
+            cmd.arg("-NoExit");
+            cmd.arg("-Command");
+            cmd.arg(POWERSHELL_PROMPT_INIT);
+        } else if is_posix_interactive_shell(&shell_path) {
+            cmd.arg("-i");
         }
-        cmd.arg("-i");
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         if let Some(dir) = cwd {
@@ -134,7 +205,7 @@ impl PtySession {
         let mut child = pair
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("failed to spawn {}", bash_path.display()))?;
+            .with_context(|| format!("failed to spawn {}", shell_path.display()))?;
         let killer = child.clone_killer();
         drop(pair.slave);
 
@@ -297,11 +368,36 @@ fn queue_event(
     true
 }
 
+const POWERSHELL_PROMPT_INIT: &str = r#"function global:prompt { $ec = if ($?) { 0 } else { 1 }; $p = (Get-Location).Path -replace '\\', '/'; "$([char]27)]133;D;$ec$([char]7)$([char]27)]7;file://$env:COMPUTERNAME/$p$([char]7)$([char]27)]133;A$([char]7)" }"#;
+
 fn is_bash_executable(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+        })
+}
+
+fn is_powershell_executable(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("powershell")
+                || name.eq_ignore_ascii_case("powershell.exe")
+                || name.eq_ignore_ascii_case("pwsh")
+                || name.eq_ignore_ascii_case("pwsh.exe")
+        })
+}
+
+fn is_posix_interactive_shell(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            matches!(
+                stem.to_ascii_lowercase().as_str(),
+                "bash" | "zsh" | "sh" | "fish" | "dash" | "ksh"
+            )
         })
 }
 
@@ -325,7 +421,7 @@ fn write_bash_rcfile() -> Option<PathBuf> {
     Some(rcfile)
 }
 
-fn write_rcfile_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_rcfile_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
     let (temp_path, mut file) = loop {
@@ -353,34 +449,4 @@ fn write_rcfile_atomically(path: &std::path::Path, contents: &[u8]) -> std::io::
         let _ = std::fs::remove_file(temp_path);
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn concurrent_rcfile_writes_never_expose_partial_contents() {
-        let dir = std::env::temp_dir().join(format!("newterm-rcfile-test-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("bashrc");
-        let contents = vec![b'x'; 8192];
-        std::fs::write(&path, &contents).unwrap();
-
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                let path = &path;
-                let contents = &contents;
-                scope.spawn(move || {
-                    for _ in 0..100 {
-                        write_rcfile_atomically(path, contents).unwrap();
-                        assert_eq!(std::fs::read(path).unwrap(), *contents);
-                    }
-                });
-            }
-        });
-
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

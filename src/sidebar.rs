@@ -18,8 +18,8 @@ const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const HEADER_HEIGHT: f32 = 30.0;
 const RESIZE_HANDLE_WIDTH: f32 = 6.0;
-const MIN_SIDEBAR_WIDTH: f32 = 180.0;
-const MIN_TERMINAL_WIDTH: f32 = 200.0;
+pub(crate) const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+pub(crate) const MIN_TERMINAL_WIDTH: f32 = 200.0;
 
 fn syntax_resources() -> &'static (SyntaxSet, Theme) {
     static RESOURCES: OnceLock<(SyntaxSet, Theme)> = OnceLock::new();
@@ -35,9 +35,9 @@ fn syntax_resources() -> &'static (SyntaxSet, Theme) {
 }
 
 #[derive(Debug, Clone)]
-struct StyledSpan {
-    text: String,
-    color: vg::Color,
+pub(crate) struct StyledSpan {
+    pub(crate) text: String,
+    pub(crate) color: vg::Color,
     bold: bool,
     italic: bool,
 }
@@ -177,7 +177,7 @@ fn sidebar_font_size(terminal_font_size: f32) -> f32 {
     (config::clamp_font_size(terminal_font_size) - 1.5).max(config::MIN_FONT_SIZE)
 }
 
-fn clamp_sidebar_width(desired_w: f32, total_window_w: f32) -> f32 {
+pub(crate) fn clamp_sidebar_width(desired_w: f32, total_window_w: f32) -> f32 {
     let max_w = (total_window_w - MIN_TERMINAL_WIDTH).max(MIN_SIDEBAR_WIDTH);
     desired_w.clamp(MIN_SIDEBAR_WIDTH, max_w)
 }
@@ -627,7 +627,7 @@ impl FileSidebarView {
     }
 }
 
-fn load_image_preview(path: &Path) -> Result<(vg::Image, i32, i32), String> {
+pub(crate) fn load_image_preview(path: &Path) -> Result<(vg::Image, i32, i32), String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("Failed to open image: {e}"))?;
     let mut buf = Vec::new();
@@ -649,7 +649,7 @@ fn load_image_preview(path: &Path) -> Result<(vg::Image, i32, i32), String> {
     Ok((image, w, h))
 }
 
-fn read_text_preview(path: &Path) -> (Vec<Vec<StyledSpan>>, String, bool) {
+pub(crate) fn read_text_preview(path: &Path) -> (Vec<Vec<StyledSpan>>, String, bool) {
     let default_fg = vg::Color::from_rgb(0xCD, 0xD6, 0xF4);
     let error_fg = vg::Color::from_rgb(0xF3, 0x8B, 0xA8);
     let warn_fg = vg::Color::from_rgb(0xF9, 0xE2, 0xAF);
@@ -766,54 +766,4 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_text_preview_highlights_rust_and_toml() {
-        let rs_path = std::env::current_dir().unwrap().join("src/fonts.rs");
-        let (lines, syntax_name, truncated) = read_text_preview(&rs_path);
-        assert!(!truncated);
-        assert_eq!(syntax_name, "Rust");
-        // Verify syntax highlighting produces multiple distinct colors across spans.
-        let distinct_colors: std::collections::HashSet<(u8, u8, u8)> = lines
-            .iter()
-            .flat_map(|l| l.iter().map(|s| (s.color.r(), s.color.g(), s.color.b())))
-            .collect();
-        assert!(
-            distinct_colors.len() >= 3,
-            "expected multiple highlight colors for Rust file, got {}",
-            distinct_colors.len()
-        );
-        let full_text: String = lines
-            .iter()
-            .flat_map(|l| l.iter().map(|s| s.text.as_str()))
-            .collect();
-        assert!(full_text.contains("struct MonoFonts"));
-    }
-
-    #[test]
-    fn load_image_preview_decodes_screenshot_png() {
-        let path = std::env::current_dir()
-            .unwrap()
-            .join("docs/screenshots/overview-blocks.png");
-        if path.is_file() {
-            let (_img, w, h) = load_image_preview(&path).expect("should decode PNG");
-            assert_eq!(w, 920);
-            assert_eq!(h, 560);
-        }
-    }
-
-    #[test]
-    fn clamp_sidebar_width_respects_min_and_max_bounds() {
-        assert_eq!(clamp_sidebar_width(50.0, 920.0), MIN_SIDEBAR_WIDTH);
-        assert_eq!(clamp_sidebar_width(400.0, 920.0), 400.0);
-        assert_eq!(
-            clamp_sidebar_width(900.0, 920.0),
-            920.0 - MIN_TERMINAL_WIDTH
-        );
-    }
 }
