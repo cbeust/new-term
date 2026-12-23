@@ -961,6 +961,16 @@
         );
     }
     #[test]
+    fn window_title_includes_crate_version() {
+        let ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(format_window_title(None), format!("NewTerm v{ver} — bash"));
+        assert_eq!(format_window_title(Some("   ")), format!("NewTerm v{ver} — bash"));
+        assert_eq!(
+            format_window_title(Some("PowerShell")),
+            format!("NewTerm v{ver} — PowerShell")
+        );
+    }
+    #[test]
     fn load_window_icon_decodes_embedded_png() {
         let (w, h, rgba) = load_window_icon().expect("embedded icon.png should decode");
         assert_eq!(w, 512);

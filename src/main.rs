@@ -37,6 +37,15 @@ use vizia::vg;
 use crate::fonts::MonoFonts;
 use crate::pty::{PtyEvent, PtySession};
 
+const APP_TITLE_PREFIX: &str = concat!("NewTerm v", env!("CARGO_PKG_VERSION"));
+
+fn format_window_title(subtitle: Option<&str>) -> String {
+    match subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => format!("{APP_TITLE_PREFIX} — {sub}"),
+        None => format!("{APP_TITLE_PREFIX} — bash"),
+    }
+}
+
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 30;
 const MAX_PTY_BYTES_PER_FRAME: usize = 32 * 1024;
@@ -135,7 +144,7 @@ fn main() -> anyhow::Result<()> {
         .height(Stretch(1.0))
         .background_color(Color::rgb(0x1E, 0x1E, 0x2E));
     })
-    .title("NewTerm — bash")
+    .title(format_window_title(None))
     .inner_size((920, 560));
 
     if let Some((w, h, rgba)) = load_window_icon() {
@@ -1304,11 +1313,7 @@ impl TerminalCore {
                 input_bar::InputBarEvent::SetCompletionOpen(tab.active_popup.is_some()),
             );
         }
-        let win_title = if tab.last_title.is_empty() {
-            "NewTerm — bash".to_owned()
-        } else {
-            format!("NewTerm — {}", tab.last_title)
-        };
+        let win_title = format_window_title(Some(&tab.last_title));
         cx.emit(WindowEvent::SetTitle(win_title));
         self.sync_tab_bar(cx);
         cx.needs_redraw();
@@ -1711,7 +1716,7 @@ impl View for TerminalView {
                         core.tabs[tab_idx].last_title = title.clone();
                         tab_bar_dirty = true;
                         if is_active {
-                            cx.emit(WindowEvent::SetTitle(format!("NewTerm — {title}")));
+                            cx.emit(WindowEvent::SetTitle(format_window_title(Some(&title))));
                         }
                     }
 
