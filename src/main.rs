@@ -1,8 +1,6 @@
 mod click_action;
 mod completion;
 mod config;
-#[cfg(all(windows, target_env = "msvc"))]
-mod embedded_dll;
 mod file_menu;
 mod fonts;
 mod input;
@@ -14,29 +12,21 @@ mod system_menu;
 mod tab_bar;
 #[cfg(test)]
 mod tests;
+mod vt;
 
 use std::cell::RefCell;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
-use libghostty_vt::fmt::Format;
-use libghostty_vt::key;
-use libghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use libghostty_vt::screen::{CellWide, Screen, TrackedGridRef};
-use libghostty_vt::selection::gesture::{
-    DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent,
-};
-use libghostty_vt::selection::{FormatOptions, SelectLineOptions, SelectWordOptions};
-use libghostty_vt::style::{PaletteIndex, RgbColor, Style, Underline};
-use libghostty_vt::terminal::{Point, PointCoordinate, PointSpace, ScrollViewport};
-use libghostty_vt::{RenderState, Terminal, TerminalOptions};
+use alacritty_terminal::index::{Column, Line, Point as AlacPoint};
+use alacritty_terminal::term::cell::Flags as CellFlags;
 use vizia::prelude::*;
 use vizia::vg;
 
 use crate::fonts::MonoFonts;
 use crate::pty::{PtyEvent, PtySession};
+use crate::vt::{CursorVisualStyle, RgbColor, ScrollViewport, VtTerminal};
 
 const APP_TITLE_PREFIX: &str = concat!("NewTerm v", env!("CARGO_PKG_VERSION"));
 
@@ -85,9 +75,6 @@ const BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x45, 0x47, 0x5A);
 const POWERSHELL_BLOCK_SEPARATOR_COLOR: vg::Color = vg::Color::from_rgb(0x3B, 0x5B, 0x8A);
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(all(windows, target_env = "msvc"))]
-    embedded_dll::ensure_loaded()?;
-
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!(
             "{} {}",
@@ -225,7 +212,7 @@ struct CommandBlock {
     command: String,
     cwd: PathBuf,
     failed: bool,
-    start: TrackedGridRef,
+    start_y: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,32 +240,15 @@ struct CommandBlocks {
 }
 
 impl CommandBlocks {
-    fn record_start(&mut self, terminal: &Terminal<'_, '_>, command: &str, cwd: PathBuf) {
+    fn record_start(&mut self, terminal: &VtTerminal, command: &str, cwd: PathBuf) {
         let trimmed = command.trim();
-        if trimmed.is_empty() || terminal.active_screen().ok() != Some(Screen::Primary) {
+        if trimmed.is_empty() || !terminal.is_primary_screen() {
             return;
         }
-        let Ok(cursor_y) = terminal.cursor_y() else {
-            return;
-        };
-        let Ok(tracked) = terminal.track_grid_ref(Point::Active(PointCoordinate {
-            x: 0,
-            y: u32::from(cursor_y),
-        })) else {
-            return;
-        };
-        let new_y = tracked
-            .point(PointSpace::Screen)
-            .ok()
-            .flatten()
-            .map(|c| c.y);
-        let last_y = self
-            .blocks
-            .last()
-            .and_then(|b| b.start.point(PointSpace::Screen).ok().flatten())
-            .map(|c| c.y);
+        let new_y = terminal.scrollback_rows() as u64 + u64::from(terminal.cursor_y());
+        let last_y = self.blocks.last().map(|b| b.start_y);
 
-        if new_y.is_some() && new_y == last_y {
+        if Some(new_y) == last_y {
             if let Some(last) = self.blocks.last_mut() {
                 last.command = trimmed.to_string();
                 last.cwd = cwd;
@@ -296,7 +266,7 @@ impl CommandBlocks {
             command: trimmed.to_string(),
             cwd,
             failed: false,
-            start: tracked,
+            start_y: new_y,
         });
     }
 
@@ -310,21 +280,17 @@ impl CommandBlocks {
     }
 
     fn resolve(&mut self) -> Vec<ResolvedBlock> {
-        let mut resolved = Vec::with_capacity(self.blocks.len());
-        self.blocks.retain(|block| {
-            if let Ok(Some(coord)) = block.start.point(PointSpace::Screen) {
-                resolved.push(ResolvedBlock {
-                    start_y: u64::from(coord.y),
-                    id: block.id,
-                    command: block.command.clone(),
-                    cwd: block.cwd.clone(),
-                    failed: block.failed,
-                });
-                true
-            } else {
-                false
-            }
-        });
+        let mut resolved: Vec<ResolvedBlock> = self
+            .blocks
+            .iter()
+            .map(|block| ResolvedBlock {
+                start_y: block.start_y,
+                id: block.id,
+                command: block.command.clone(),
+                cwd: block.cwd.clone(),
+                failed: block.failed,
+            })
+            .collect();
         resolved.sort_by_key(|b| (b.start_y, b.id));
 
         let mut deduped: Vec<ResolvedBlock> = Vec::with_capacity(resolved.len());
@@ -548,8 +514,7 @@ fn apply_osc_prefix(prefix: &[u8], out: &mut OscBatchSignals) {
 
 struct TerminalTab {
     id: usize,
-    selection_gesture: Gesture<'static>,
-    terminal: Terminal<'static, 'static>,
+    terminal: VtTerminal,
     pty: Option<PtySession>,
     blocks: CommandBlocks,
     last_title: String,
@@ -565,13 +530,9 @@ struct TerminalTab {
     osc_tracker: OscPromptTracker,
     command_running: bool,
     selecting: bool,
+    selection_dragged: bool,
+    selection_click_count: u8,
     pending_click_action: Option<(f32, f32, click_action::ClickAction)>,
-}
-
-impl Drop for TerminalTab {
-    fn drop(&mut self) {
-        self.selection_gesture.reset(&self.terminal);
-    }
 }
 
 impl TerminalTab {
@@ -584,16 +545,11 @@ impl TerminalTab {
         shell_id: Option<u32>,
         shell_icon: tab_bar::ShellIcon,
     ) -> anyhow::Result<Self> {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols,
-            rows,
-            max_scrollback: 10_000,
-        })?;
-        apply_theme(&mut terminal, shell_icon)?;
+        let mut terminal = VtTerminal::new(cols, rows, 10_000);
+        apply_theme(&mut terminal, shell_icon);
 
         Ok(Self {
             id,
-            selection_gesture: Gesture::new()?,
             terminal,
             pty: None,
             blocks: CommandBlocks::default(),
@@ -610,23 +566,14 @@ impl TerminalTab {
             osc_tracker: OscPromptTracker::default(),
             command_running: false,
             selecting: false,
+            selection_dragged: false,
+            selection_click_count: 1,
             pending_click_action: None,
         })
     }
 
     fn selected_text(&self) -> Option<String> {
-        let bytes = self
-            .terminal
-            .format_selection_alloc(
-                None,
-                FormatOptions::new()
-                    .with_emit_format(Format::Plain)
-                    .with_unwrap(true)
-                    .with_trim(true),
-            )
-            .ok()??;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        (!text.is_empty()).then_some(text)
+        self.terminal.selected_text()
     }
 
     fn has_selection(&self) -> bool {
@@ -634,9 +581,9 @@ impl TerminalTab {
     }
 
     fn clear_selection(&mut self) {
-        let _ = self.terminal.set_selection(None);
-        self.selection_gesture.reset(&self.terminal);
+        self.terminal.clear_selection();
         self.selecting = false;
+        self.selection_dragged = false;
         self.pending_click_action = None;
     }
 
@@ -664,12 +611,13 @@ impl TerminalTab {
         )?;
 
         let writer = pty.writer_handle();
-        self.terminal.on_pty_write(move |_term, data| {
+        self.terminal.on_pty_write(move |data| {
+            use std::io::Write;
             if let Ok(mut w) = writer.try_borrow_mut() {
                 let _ = w.write_all(data);
                 let _ = w.flush();
             }
-        })?;
+        });
 
         self.pty = Some(pty);
         Ok(())
@@ -736,23 +684,10 @@ struct HoveredLink {
     action: click_action::ClickAction,
 }
 
-fn selection_drag_x(x: f32, cell_w: f32, geometry_cell_w: u32) -> f64 {
-    f64::from(x) / f64::from(cell_w) * f64::from(geometry_cell_w)
-}
-
 struct TerminalCore {
     tabs: Vec<TerminalTab>,
     active_tab: usize,
     next_tab_id: usize,
-    render_state: RenderState<'static>,
-    row_iter: RowIterator<'static>,
-    cell_iter: CellIterator<'static>,
-    key_encoder: key::Encoder<'static>,
-    key_event: key::Event<'static>,
-    press_event: PressEvent<'static>,
-    drag_event: DragEvent<'static>,
-    release_event: ReleaseEvent<'static>,
-    start_instant: Instant,
     click_router: click_action::ClickRouter,
     hovered_link: Option<HoveredLink>,
     file_menu: Option<file_menu::FileContextMenu>,
@@ -825,15 +760,6 @@ impl TerminalCore {
             tabs,
             active_tab,
             next_tab_id,
-            render_state: RenderState::new()?,
-            row_iter: RowIterator::new()?,
-            cell_iter: CellIterator::new()?,
-            key_encoder: key::Encoder::new()?,
-            key_event: key::Event::new()?,
-            press_event: PressEvent::new()?,
-            drag_event: DragEvent::new()?,
-            release_event: ReleaseEvent::new()?,
-            start_instant: Instant::now(),
             click_router: click_action::ClickRouter::with_defaults(),
             hovered_link: None,
             file_menu: None,
@@ -990,7 +916,7 @@ impl TerminalCore {
         self.cell_w_px = cw_px as u16;
         self.cell_h_px = ch_px as u16;
         for tab in &mut self.tabs {
-            let _ = tab.terminal.resize(new_cols, new_rows, cw_px, ch_px);
+            tab.terminal.resize(new_cols, new_rows);
             if let Some(pty) = &tab.pty {
                 pty.resize(new_cols, new_rows, cw_px as u16, ch_px as u16);
             }
@@ -1035,44 +961,17 @@ impl TerminalCore {
         my: f32,
         click_hint: u8,
     ) {
-        let (col, row, _, _) = self.clamp_viewport_coord(bounds, scale, mx, my);
+        let (col, row, cell_w, _) = self.clamp_viewport_coord(bounds, scale, mx, my);
+        let rel_x = mx - bounds.x;
+        let cell_frac = (rel_x / cell_w) - f32::from(col);
+        let side_right = cell_frac >= 0.5;
         let active_idx = self.active_tab;
         let tab = &mut self.tabs[active_idx];
-        let _ = self
-            .press_event
-            .set_position((mx - bounds.x) as f64, (my - bounds.y) as f64)
-            .and_then(|ev| ev.set_time(self.start_instant.elapsed()))
-            .and_then(|ev| ev.set_repeat_interval(Duration::from_millis(600)))
-            .and_then(|ev| ev.set_repeat_distance(16.0 * f64::from(scale)));
-
-        let point = Point::Viewport(PointCoordinate { x: col, y: row });
-        if let Ok(grid_ref) = tab.terminal.grid_ref(point) {
-            let mut sel = self
-                .press_event
-                .apply(&mut tab.selection_gesture, &tab.terminal, grid_ref)
-                .ok()
-                .flatten();
-
-            let count = tab.selection_gesture.click_count(&tab.terminal).unwrap_or(0);
-            if click_hint == 2 && (sel.is_none() || count < 2) {
-                if let Ok(g2) = tab.terminal.grid_ref(point) {
-                    sel = tab
-                        .terminal
-                        .select_word(SelectWordOptions::new(g2))
-                        .ok()
-                        .flatten();
-                }
-            } else if click_hint >= 3 && (sel.is_none() || count < 3) {
-                if let Ok(g2) = tab.terminal.grid_ref(point) {
-                    sel = tab
-                        .terminal
-                        .select_line(SelectLineOptions::new(g2))
-                        .ok()
-                        .flatten();
-                }
-            }
-            let _ = tab.terminal.set_selection(sel.as_ref());
-        }
+        let count = click_hint.max(1);
+        tab.selection_click_count = count;
+        tab.selection_dragged = false;
+        tab.terminal
+            .start_selection(usize::from(col), row as usize, side_right, count);
         tab.selecting = true;
     }
 
@@ -1082,7 +981,7 @@ impl TerminalCore {
         scale: f32,
         mx: f32,
         my: f32,
-        rectangle: bool,
+        _rectangle: bool,
     ) {
         let (col, row, cell_w, _) = self.clamp_viewport_coord(bounds, scale, mx, my);
         let active_idx = self.active_tab;
@@ -1096,52 +995,26 @@ impl TerminalCore {
             return;
         }
 
-        let geometry = Geometry {
-            columns: u32::from(self.cols.max(1)),
-            cell_width: cell_w.round().max(1.0) as u32,
-            padding_left: 0,
-            screen_height: bounds.h.round().max(1.0) as u32,
-        };
-        let _ = self
-            .drag_event
-            .set_position(
-                selection_drag_x(mx - bounds.x, cell_w, geometry.cell_width),
-                (my - bounds.y) as f64,
-            )
-            .and_then(|ev| ev.set_rectangle(rectangle));
-
-        if let Ok(grid_ref) = tab
-            .terminal
-            .grid_ref(Point::Viewport(PointCoordinate { x: col, y: row }))
-            && let Ok(sel) =
-                self.drag_event
-                    .apply(&mut tab.selection_gesture, &tab.terminal, grid_ref, geometry)
-        {
-            let _ = tab.terminal.set_selection(sel.as_ref());
-        }
+        tab.selection_dragged = true;
+        let rel_x = mx - bounds.x;
+        let cell_frac = (rel_x / cell_w) - f32::from(col);
+        let side_right = cell_frac >= 0.5;
+        tab.terminal
+            .update_selection(usize::from(col), row as usize, side_right);
     }
 
     fn finish_selection_release(
         &mut self,
-        bounds: BoundingBox,
-        scale: f32,
-        mx: f32,
-        my: f32,
+        _bounds: BoundingBox,
+        _scale: f32,
+        _mx: f32,
+        _my: f32,
     ) -> Option<click_action::ClickAction> {
-        let (col, row, _, _) = self.clamp_viewport_coord(bounds, scale, mx, my);
         let active_idx = self.active_tab;
         let tab = &mut self.tabs[active_idx];
         tab.selecting = false;
-        let grid_ref = tab
-            .terminal
-            .grid_ref(Point::Viewport(PointCoordinate { x: col, y: row }))
-            .ok();
-        let _ = self
-            .release_event
-            .apply(&mut tab.selection_gesture, &tab.terminal, grid_ref);
-
-        let did_drag = tab.selection_gesture.dragged(&tab.terminal).unwrap_or(false);
-        let click_count = tab.selection_gesture.click_count(&tab.terminal).unwrap_or(1);
+        let did_drag = tab.selection_dragged;
+        let click_count = tab.selection_click_count;
         let pending = tab.pending_click_action.take();
         if !did_drag && click_count <= 1 {
             pending.map(|(_, _, action)| action)
@@ -1404,7 +1277,7 @@ impl TerminalCore {
         if self.active().active_popup.is_some() {
             return None;
         }
-        if self.active().terminal.active_screen().ok() != Some(Screen::Primary) {
+        if !self.active().terminal.is_primary_screen() {
             return None;
         }
 
@@ -1418,11 +1291,7 @@ impl TerminalCore {
 
         let active_idx = self.active_tab;
         let active_cwd = self.tabs[active_idx].current_cwd();
-        let viewport_top = self.tabs[active_idx]
-            .terminal
-            .scrollbar()
-            .map(|s| s.offset)
-            .unwrap_or(0);
+        let viewport_top = self.tabs[active_idx].terminal.viewport_top_y();
         let row_screen_y = viewport_top + u64::from(row);
 
         // Determine the working directory of the command block containing this row,
@@ -1594,13 +1463,8 @@ impl TerminalCore {
     }
 }
 
-fn scroll_terminal_to_screen_y(terminal: &mut Terminal<'_, '_>, target_y: u64) {
-    if let Ok(sb) = terminal.scrollbar() {
-        let delta = target_y as isize - sb.offset as isize;
-        if delta != 0 {
-            terminal.scroll_viewport(ScrollViewport::Delta(delta));
-        }
-    }
+fn scroll_terminal_to_screen_y(terminal: &mut VtTerminal, target_y: u64) {
+    terminal.scroll_to_screen_y(target_y);
 }
 
 pub struct TerminalView {
@@ -1610,7 +1474,7 @@ pub struct TerminalView {
 impl TerminalView {
     pub fn new(cx: &mut Context, cfg: config::Config) -> Handle<'_, Self> {
         let core = TerminalCore::new_with_config(cfg, true)
-            .expect("failed to initialize libghostty-vt terminal");
+            .expect("failed to initialize alacritty_terminal backend");
         let pty_proxy = cx.get_proxy();
         let ui_proxy = cx.get_proxy();
         let handle = Self {
@@ -1653,8 +1517,6 @@ impl TerminalView {
                             Code::Tab,
                             mods,
                             &mut core_ref.tabs[active_idx].terminal,
-                            &mut core_ref.key_encoder,
-                            &mut core_ref.key_event,
                         );
                         core_ref.tabs[active_idx].write_pty(&encoded);
                         meta.consume();
@@ -1744,12 +1606,14 @@ impl View for TerminalView {
                     }
 
                     let mut tab_bar_dirty = false;
-                    let new_title = core.tabs[tab_idx]
-                        .terminal
-                        .title()
-                        .ok()
-                        .filter(|t| !t.is_empty() && *t != core.tabs[tab_idx].last_title)
-                        .map(str::to_owned);
+                    let new_title = {
+                        let t = core.tabs[tab_idx].terminal.title();
+                        if !t.is_empty() && t != core.tabs[tab_idx].last_title {
+                            Some(t)
+                        } else {
+                            None
+                        }
+                    };
                     if let Some(title) = new_title {
                         core.tabs[tab_idx].last_title = title.clone();
                         tab_bar_dirty = true;
@@ -1758,12 +1622,14 @@ impl View for TerminalView {
                         }
                     }
 
-                    let new_pwd = core.tabs[tab_idx]
-                        .terminal
-                        .pwd()
-                        .ok()
-                        .filter(|p| !p.is_empty() && *p != core.tabs[tab_idx].last_pwd)
-                        .map(str::to_owned);
+                    let new_pwd = {
+                        let p = core.tabs[tab_idx].terminal.pwd();
+                        if !p.is_empty() && p != core.tabs[tab_idx].last_pwd {
+                            Some(p.to_owned())
+                        } else {
+                            None
+                        }
+                    };
                     if let Some(pwd) = new_pwd {
                         core.tabs[tab_idx].last_pwd = pwd.clone();
                         tab_bar_dirty = true;
@@ -2584,12 +2450,9 @@ impl View for TerminalView {
                 let is_select_all = (mods.ctrl() && mods.shift() && *code == Code::KeyA)
                     || (cfg!(target_os = "macos") && mods.logo() && *code == Code::KeyA);
                 if is_select_all {
-                    let core = self.core.borrow();
-                    let tab = core.active();
-                    if let Ok(Some(sel)) = tab.terminal.select_all() {
-                        let _ = tab.terminal.set_selection(Some(&sel));
-                        cx.needs_redraw();
-                    }
+                    let mut core = self.core.borrow_mut();
+                    core.active_mut().terminal.select_all();
+                    cx.needs_redraw();
                     return;
                 }
 
@@ -2622,8 +2485,6 @@ impl View for TerminalView {
                     *code,
                     mods,
                     &mut core_ref.tabs[active_idx].terminal,
-                    &mut core_ref.key_encoder,
-                    &mut core_ref.key_event,
                 );
                 core_ref.tabs[active_idx].write_pty(&encoded);
             }
@@ -2674,32 +2535,23 @@ impl TerminalCore {
         } else {
             BLOCK_SEPARATOR_COLOR
         };
-        let is_primary =
-            active_tab.terminal.active_screen().unwrap_or(Screen::Primary) == Screen::Primary;
+        let is_primary = active_tab.terminal.is_primary_screen();
         let (resolved_blocks, viewport_top_y, last_output_screen_y, cursor_x) = if is_primary {
             let resolved = active_tab.blocks.resolve();
-            let viewport_top = active_tab
-                .terminal
-                .scrollbar()
-                .map(|s| s.offset)
-                .unwrap_or(0);
-            let scrollback_rows = active_tab.terminal.scrollback_rows().unwrap_or(0) as u64;
-            let cursor_y = u64::from(active_tab.terminal.cursor_y().unwrap_or(0));
-            let cursor_x = active_tab.terminal.cursor_x().unwrap_or(0);
+            let viewport_top = active_tab.terminal.viewport_top_y();
+            let scrollback_rows = active_tab.terminal.scrollback_rows() as u64;
+            let cursor_y = u64::from(active_tab.terminal.cursor_y());
+            let cursor_x = active_tab.terminal.cursor_x();
             (resolved, viewport_top, scrollback_rows + cursor_y, cursor_x)
         } else {
             (Vec::new(), 0, 0, 0)
         };
 
-        let Ok(snapshot) = core_ref.render_state.update(&active_tab.terminal) else {
-            core_ref.release_wake_and_rewake_tab(active_idx);
-            return;
-        };
-        let Ok(colors) = snapshot.colors() else {
-            drop(snapshot);
-            core_ref.release_wake_and_rewake_tab(active_idx);
-            return;
-        };
+        let colors = active_tab.terminal.colors();
+        let display_offset = active_tab.terminal.display_offset();
+        let sel_range = active_tab.terminal.selection_range();
+        let vis_rows = active_tab.terminal.rows();
+        let vis_cols = active_tab.terminal.cols();
 
         canvas.save();
         let clip_rect = vg::Rect::from_xywh(bounds.x, bounds.y, bounds.w, bounds.h);
@@ -2710,10 +2562,12 @@ impl TerminalCore {
         paint.set_color(to_vg_color(colors.background, 255));
         canvas.draw_rect(clip_rect, &paint);
 
-        if let Ok(mut row_iter) = core_ref.row_iter.update(&snapshot) {
-            let mut row_idx = 0usize;
-            while let Some(row) = row_iter.next() {
+        {
+            let grid = active_tab.terminal.grid();
+            for row_idx in 0..usize::from(vis_rows) {
                 let y = bounds.y + row_idx as f32 * cell_h;
+                let line = Line(row_idx as i32 - display_offset as i32);
+                let row = &grid[line];
                 let block_info = if is_primary {
                     row_block_info(
                         &resolved_blocks,
@@ -2783,9 +2637,6 @@ impl TerminalCore {
                         vg::Color::from_rgb(0x89, 0xB4, 0xFA)
                     });
                     canvas.draw_str(&label, (label_x, y + baseline), &bold, &paint);
-
-                    let _ = row.set_dirty(false);
-                    row_idx += 1;
                     continue;
                 }
 
@@ -2795,13 +2646,29 @@ impl TerminalCore {
                     canvas.draw_rect(vg::Rect::from_xywh(bounds.x, y, bounds.w, cell_h), &paint);
                 }
 
-                let row_sel = row.selection().ok().flatten();
-                if let Some(sel) = row_sel {
-                    let sx = bounds.x + f32::from(sel.start_x) * cell_w;
-                    let sw = f32::from(sel.end_x.saturating_sub(sel.start_x) + 1) * cell_w;
-                    paint.set_style(vg::PaintStyle::Fill);
-                    paint.set_color(to_vg_color(SELECTION_BG, 255));
-                    canvas.draw_rect(vg::Rect::from_xywh(sx, y, sw, cell_h), &paint);
+                if let Some(sel) = sel_range {
+                    let mut run_start: Option<usize> = None;
+                    for col_idx in 0..usize::from(vis_cols) {
+                        let selected = sel.contains(AlacPoint::new(line, Column(col_idx)));
+                        if selected && run_start.is_none() {
+                            run_start = Some(col_idx);
+                        } else if !selected
+                            && let Some(start_col) = run_start.take()
+                        {
+                            let sx = bounds.x + start_col as f32 * cell_w;
+                            let sw = (col_idx - start_col) as f32 * cell_w;
+                            paint.set_style(vg::PaintStyle::Fill);
+                            paint.set_color(to_vg_color(SELECTION_BG, 255));
+                            canvas.draw_rect(vg::Rect::from_xywh(sx, y, sw, cell_h), &paint);
+                        }
+                    }
+                    if let Some(start_col) = run_start {
+                        let sx = bounds.x + start_col as f32 * cell_w;
+                        let sw = (usize::from(vis_cols) - start_col) as f32 * cell_w;
+                        paint.set_style(vg::PaintStyle::Fill);
+                        paint.set_color(to_vg_color(SELECTION_BG, 255));
+                        canvas.draw_rect(vg::Rect::from_xywh(sx, y, sw, cell_h), &paint);
+                    }
                 }
 
                 core_ref.run_buf.clear();
@@ -2810,143 +2677,81 @@ impl TerminalCore {
                 let mut run_bold = false;
                 let mut run_italic = false;
 
-                if let Ok(mut cell_iter) = core_ref.cell_iter.update(&row) {
-                    let mut col_idx = 0usize;
-                    while let Some(cell) = cell_iter.next() {
-                        let wide = cell
-                            .raw_cell()
-                            .and_then(|raw| raw.wide())
-                            .unwrap_or(CellWide::Narrow);
+                for col_idx in 0..usize::from(vis_cols) {
+                    let cell = &row[Column(col_idx)];
+                    let flags = cell.flags;
 
-                        if wide == CellWide::SpacerTail {
-                            flush_text_run(
-                                canvas,
-                                &mut paint,
-                                &mut core_ref.run_buf,
-                                &mut run_start_x,
-                                y + baseline,
-                                run_fg,
-                                run_bold,
-                                run_italic,
-                                &regular,
-                                &bold,
-                                &italic,
-                                &bold_italic,
-                            );
-                            col_idx += 1;
-                            continue;
+                    if flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                        flush_text_run(
+                            canvas,
+                            &mut paint,
+                            &mut core_ref.run_buf,
+                            &mut run_start_x,
+                            y + baseline,
+                            run_fg,
+                            run_bold,
+                            run_italic,
+                            &regular,
+                            &bold,
+                            &italic,
+                            &bold_italic,
+                        );
+                        continue;
+                    }
+
+                    let is_wide = flags.contains(CellFlags::WIDE_CHAR);
+                    let width_cells = if is_wide { 2.0 } else { 1.0 };
+                    let x = bounds.x + col_idx as f32 * cell_w;
+
+                    let is_bold = flags.contains(CellFlags::BOLD);
+                    let is_italic = flags.contains(CellFlags::ITALIC);
+                    let is_faint = flags.contains(CellFlags::DIM);
+                    let is_inverse = flags.contains(CellFlags::INVERSE);
+                    let is_hidden = flags.contains(CellFlags::HIDDEN);
+                    let has_underline = flags.intersects(CellFlags::ALL_UNDERLINES);
+                    let has_strike = flags.contains(CellFlags::STRIKEOUT);
+
+                    let mut fg = if block_info.failed {
+                        ERROR_TEXT_FG
+                    } else {
+                        active_tab.terminal.resolve_color(cell.fg, row_bg)
+                    };
+                    let mut bg = active_tab.terminal.resolve_color(cell.bg, row_bg);
+
+                    if is_inverse {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+
+                    let cell_selected =
+                        sel_range.is_some_and(|s| s.contains(AlacPoint::new(line, Column(col_idx))));
+                    if !cell_selected && bg != row_bg {
+                        paint.set_style(vg::PaintStyle::Fill);
+                        paint.set_color(to_vg_color(bg, 255));
+                        canvas.draw_rect(
+                            vg::Rect::from_xywh(x, y, cell_w * width_cells, cell_h),
+                            &paint,
+                        );
+                    }
+
+                    let fg_rgb = if is_faint {
+                        RgbColor {
+                            r: fg.r / 2,
+                            g: fg.g / 2,
+                            b: fg.b / 2,
                         }
+                    } else {
+                        fg
+                    };
+                    let fg_color = to_vg_color(fg_rgb, 255);
 
-                        let width_cells = if wide == CellWide::Wide { 2.0 } else { 1.0 };
-                        let x = bounds.x + col_idx as f32 * cell_w;
-
-                        let has_styling = cell.has_styling().unwrap_or(true);
-                        let style = if has_styling {
-                            cell.style().unwrap_or_default()
-                        } else {
-                            Style::default()
-                        };
-                        let mut fg = if block_info.failed {
-                            ERROR_TEXT_FG
-                        } else {
-                            cell.fg_color().ok().flatten().unwrap_or(colors.foreground)
-                        };
-                        let mut bg = cell.bg_color().ok().flatten().unwrap_or(row_bg);
-
-                        if style.inverse {
-                            std::mem::swap(&mut fg, &mut bg);
-                        }
-
-                        let cell_selected = row_sel.is_some_and(|s| {
-                            col_idx >= usize::from(s.start_x) && col_idx <= usize::from(s.end_x)
-                        });
-                        if !cell_selected && bg != row_bg {
-                            paint.set_style(vg::PaintStyle::Fill);
-                            paint.set_color(to_vg_color(bg, 255));
-                            canvas.draw_rect(
-                                vg::Rect::from_xywh(x, y, cell_w * width_cells, cell_h),
-                                &paint,
-                            );
-                        }
-
-                        let fg_rgb = if style.faint {
-                            RgbColor {
-                                r: fg.r / 2,
-                                g: fg.g / 2,
-                                b: fg.b / 2,
-                            }
-                        } else {
-                            fg
-                        };
-                        let fg_color = to_vg_color(fg_rgb, 255);
-
-                        if !style.invisible {
-                            core_ref.grapheme_buf.clear();
-                            if cell.graphemes_utf8(&mut core_ref.grapheme_buf).is_ok()
-                                && !core_ref.grapheme_buf.is_empty()
+                    let has_zw = cell.zerowidth().is_some_and(|z| !z.is_empty());
+                    if !is_hidden && (cell.c != ' ' || has_zw) {
+                        if !is_wide && cell.c.is_ascii() && !has_zw {
+                            if run_start_x.is_some()
+                                && (run_fg != fg_color
+                                    || run_bold != is_bold
+                                    || run_italic != is_italic)
                             {
-                                let is_ascii_single = wide == CellWide::Narrow
-                                    && core_ref.grapheme_buf.len() == 1
-                                    && core_ref.grapheme_buf.as_bytes()[0].is_ascii();
-                                if is_ascii_single {
-                                    if run_start_x.is_some()
-                                        && (run_fg != fg_color
-                                            || run_bold != style.bold
-                                            || run_italic != style.italic)
-                                    {
-                                        flush_text_run(
-                                            canvas,
-                                            &mut paint,
-                                            &mut core_ref.run_buf,
-                                            &mut run_start_x,
-                                            y + baseline,
-                                            run_fg,
-                                            run_bold,
-                                            run_italic,
-                                            &regular,
-                                            &bold,
-                                            &italic,
-                                            &bold_italic,
-                                        );
-                                    }
-                                    if run_start_x.is_none() {
-                                        run_start_x = Some(x);
-                                        run_fg = fg_color;
-                                        run_bold = style.bold;
-                                        run_italic = style.italic;
-                                    }
-                                    core_ref.run_buf.push_str(&core_ref.grapheme_buf);
-                                } else {
-                                    flush_text_run(
-                                        canvas,
-                                        &mut paint,
-                                        &mut core_ref.run_buf,
-                                        &mut run_start_x,
-                                        y + baseline,
-                                        run_fg,
-                                        run_bold,
-                                        run_italic,
-                                        &regular,
-                                        &bold,
-                                        &italic,
-                                        &bold_italic,
-                                    );
-                                    let font = match (style.bold, style.italic) {
-                                        (true, true) => &bold_italic,
-                                        (true, false) => &bold,
-                                        (false, true) => &italic,
-                                        (false, false) => &regular,
-                                    };
-                                    paint.set_style(vg::PaintStyle::Fill);
-                                    paint.set_color(fg_color);
-                                    canvas.draw_str(
-                                        &core_ref.grapheme_buf,
-                                        (x, y + baseline),
-                                        font,
-                                        &paint,
-                                    );
-                                }
-                            } else {
                                 flush_text_run(
                                     canvas,
                                     &mut paint,
@@ -2962,6 +2767,13 @@ impl TerminalCore {
                                     &bold_italic,
                                 );
                             }
+                            if run_start_x.is_none() {
+                                run_start_x = Some(x);
+                                run_fg = fg_color;
+                                run_bold = is_bold;
+                                run_italic = is_italic;
+                            }
+                            core_ref.run_buf.push(cell.c);
                         } else {
                             flush_text_run(
                                 canvas,
@@ -2977,24 +2789,58 @@ impl TerminalCore {
                                 &italic,
                                 &bold_italic,
                             );
-                        }
-
-                        if style.underline != Underline::None {
-                            let uy = y + cell_h - 1.5;
-                            paint.set_style(vg::PaintStyle::Stroke);
-                            paint.set_stroke_width(1.0);
+                            core_ref.grapheme_buf.clear();
+                            core_ref.grapheme_buf.push(cell.c);
+                            if let Some(extra) = cell.zerowidth() {
+                                for &zw in extra {
+                                    core_ref.grapheme_buf.push(zw);
+                                }
+                            }
+                            let font = match (is_bold, is_italic) {
+                                (true, true) => &bold_italic,
+                                (true, false) => &bold,
+                                (false, true) => &italic,
+                                (false, false) => &regular,
+                            };
+                            paint.set_style(vg::PaintStyle::Fill);
                             paint.set_color(fg_color);
-                            canvas.draw_line((x, uy), (x + cell_w * width_cells, uy), &paint);
+                            canvas.draw_str(
+                                &core_ref.grapheme_buf,
+                                (x, y + baseline),
+                                font,
+                                &paint,
+                            );
                         }
-                        if style.strikethrough {
-                            let sy = y + cell_h * 0.5;
-                            paint.set_style(vg::PaintStyle::Stroke);
-                            paint.set_stroke_width(1.0);
-                            paint.set_color(fg_color);
-                            canvas.draw_line((x, sy), (x + cell_w * width_cells, sy), &paint);
-                        }
+                    } else {
+                        flush_text_run(
+                            canvas,
+                            &mut paint,
+                            &mut core_ref.run_buf,
+                            &mut run_start_x,
+                            y + baseline,
+                            run_fg,
+                            run_bold,
+                            run_italic,
+                            &regular,
+                            &bold,
+                            &italic,
+                            &bold_italic,
+                        );
+                    }
 
-                        col_idx += 1;
+                    if has_underline {
+                        let uy = y + cell_h - 1.5;
+                        paint.set_style(vg::PaintStyle::Stroke);
+                        paint.set_stroke_width(1.0);
+                        paint.set_color(fg_color);
+                        canvas.draw_line((x, uy), (x + cell_w * width_cells, uy), &paint);
+                    }
+                    if has_strike {
+                        let sy = y + cell_h * 0.5;
+                        paint.set_style(vg::PaintStyle::Stroke);
+                        paint.set_stroke_width(1.0);
+                        paint.set_color(fg_color);
+                        canvas.draw_line((x, sy), (x + cell_w * width_cells, sy), &paint);
                     }
                 }
 
@@ -3012,34 +2858,18 @@ impl TerminalCore {
                     &italic,
                     &bold_italic,
                 );
-
-                let _ = row.set_dirty(false);
-                row_idx += 1;
             }
         }
 
         if core_ref.focused
-            && snapshot.cursor_visible().unwrap_or(false)
-            && let Ok(Some(cur)) = snapshot.cursor_viewport()
+            && let Some((cur_x, cur_y, cur_style)) = active_tab.terminal.cursor_viewport()
         {
-            let cursor_rgb = snapshot
-                .cursor_color()
-                .ok()
-                .flatten()
-                .or(colors.cursor)
-                .unwrap_or(RgbColor {
-                    r: 0xF5,
-                    g: 0xE0,
-                    b: 0xDC,
-                });
-            let cx = bounds.x + f32::from(cur.x) * cell_w;
-            let cy = bounds.y + f32::from(cur.y) * cell_h;
+            let cursor_rgb = colors.cursor;
+            let cx = bounds.x + f32::from(cur_x) * cell_w;
+            let cy = bounds.y + f32::from(cur_y) * cell_h;
             let cursor_rect = vg::Rect::from_xywh(cx, cy, cell_w, cell_h);
 
-            match snapshot
-                .cursor_visual_style()
-                .unwrap_or(CursorVisualStyle::Block)
-            {
+            match cur_style {
                 CursorVisualStyle::Block => {
                     paint.set_style(vg::PaintStyle::Fill);
                     paint.set_color(to_vg_color(cursor_rgb, 140));
@@ -3064,11 +2894,6 @@ impl TerminalCore {
                     paint.set_stroke_width(2.0);
                     paint.set_color(to_vg_color(cursor_rgb, 255));
                     canvas.draw_line((bx, cy), (bx, cy + cell_h), &paint);
-                }
-                _ => {
-                    paint.set_style(vg::PaintStyle::Fill);
-                    paint.set_color(to_vg_color(cursor_rgb, 140));
-                    canvas.draw_rect(cursor_rect, &paint);
                 }
             }
         }
@@ -3180,133 +3005,49 @@ impl TerminalCore {
             menu.draw(canvas, bounds, scale, &core_ref.ui_font);
         }
 
-        let _ = snapshot.set_dirty(Dirty::Clean);
-        drop(snapshot);
         canvas.restore();
         core_ref.release_wake_and_rewake_tab(active_idx);
     }
 }
 
-fn extract_viewport_row_chars(terminal: &Terminal<'_, '_>, row: u16) -> Option<Vec<char>> {
-    let cols = terminal.cols().ok()?;
-    let rows = terminal.rows().ok()?;
-    if row >= rows {
-        return None;
-    }
-
-    let mut cells = Vec::with_capacity(usize::from(cols));
-    let mut buf = ['\0'; 16];
-    for x in 0..cols {
-        let Ok(grid_ref) = terminal.grid_ref(Point::Viewport(PointCoordinate {
-            x,
-            y: u32::from(row),
-        })) else {
-            cells.push(' ');
-            continue;
-        };
-        if let Ok(cell) = grid_ref.cell()
-            && cell.wide().ok() == Some(CellWide::SpacerTail)
-        {
-            cells.push(' ');
-            continue;
-        }
-        match grid_ref.graphemes(&mut buf) {
-            Ok(n) if n > 0 => cells.push(buf[0]),
-            _ => cells.push(' '),
-        }
-    }
-    Some(cells)
+fn extract_viewport_row_chars(terminal: &VtTerminal, row: u16) -> Option<Vec<char>> {
+    terminal.viewport_row_cells(row)
 }
 
-fn extract_active_line(terminal: &Terminal<'_, '_>) -> Option<(String, usize)> {
-    let cols = terminal.cols().ok()?;
-    let rows = terminal.rows().ok()?;
-    let cursor_y = u32::from(terminal.cursor_y().ok()?);
-    let cursor_x = terminal.cursor_x().ok()?;
+fn extract_active_line(terminal: &VtTerminal) -> Option<(String, usize)> {
+    let rows = terminal.rows();
+    if rows == 0 {
+        return None;
+    }
+    let cursor_y = terminal.cursor_y();
+    let cursor_x = terminal.cursor_x();
+    let max_row = rows.saturating_sub(1);
+    let cols = usize::from(terminal.cols());
+    if cols == 0 {
+        return None;
+    }
+    let last_col = Column(cols - 1);
+    let grid = terminal.grid();
 
     let mut start_row = cursor_y;
     while start_row > 0 {
-        let is_cont = terminal
-            .grid_ref(Point::Active(PointCoordinate { x: 0, y: start_row }))
-            .ok()
-            .and_then(|gr| gr.row().ok())
-            .and_then(|r| r.is_wrap_continuation().ok())
-            .unwrap_or(false);
-        if !is_cont {
+        let prev = Line(i32::from(start_row - 1));
+        if !grid[prev][last_col].flags.contains(CellFlags::WRAPLINE) {
             break;
         }
         start_row -= 1;
     }
 
-    let max_row = u32::from(rows).saturating_sub(1);
     let mut end_row = cursor_y;
     while end_row < max_row {
-        let is_wrapped = terminal
-            .grid_ref(Point::Active(PointCoordinate { x: 0, y: end_row }))
-            .ok()
-            .and_then(|gr| gr.row().ok())
-            .and_then(|r| r.is_wrapped().ok())
-            .unwrap_or(false);
-        if !is_wrapped {
+        let cur = Line(i32::from(end_row));
+        if !grid[cur][last_col].flags.contains(CellFlags::WRAPLINE) {
             break;
         }
         end_row += 1;
     }
 
-    let mut chars = Vec::new();
-    let mut last_non_space = 0usize;
-    let mut cursor_char_idx = None;
-    let mut buf = ['\0'; 16];
-
-    for y in start_row..=end_row {
-        for x in 0..cols {
-            let Ok(grid_ref) = terminal.grid_ref(Point::Active(PointCoordinate { x, y })) else {
-                continue;
-            };
-            let Ok(cell) = grid_ref.cell() else {
-                continue;
-            };
-            if cell.wide().ok() == Some(CellWide::SpacerTail) {
-                continue;
-            }
-            if y == cursor_y && x == cursor_x {
-                cursor_char_idx = Some(chars.len());
-            }
-
-            match grid_ref.graphemes(&mut buf) {
-                Ok(0) => chars.push(' '),
-                Ok(n) => {
-                    for &ch in &buf[..n] {
-                        chars.push(ch);
-                    }
-                    if buf[..n].iter().any(|&c| c != ' ') {
-                        last_non_space = chars.len();
-                    }
-                }
-                Err(libghostty_vt::Error::OutOfSpace { required }) => {
-                    let mut big = vec!['\0'; required];
-                    if let Ok(n) = grid_ref.graphemes(&mut big)
-                        && n > 0
-                    {
-                        for &ch in &big[..n] {
-                            chars.push(ch);
-                        }
-                        if big[..n].iter().any(|&c| c != ' ') {
-                            last_non_space = chars.len();
-                        }
-                    } else {
-                        chars.push(' ');
-                    }
-                }
-                Err(_) => chars.push(' '),
-            }
-        }
-    }
-
-    let cursor_chars = cursor_char_idx.unwrap_or(chars.len());
-    let keep_len = last_non_space.max(cursor_chars).min(chars.len());
-    let text: String = chars[..keep_len].iter().collect();
-    Some((text, cursor_chars.min(keep_len)))
+    Some(terminal.active_line_text(start_row, end_row, cursor_x, cursor_y))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3419,50 +3160,39 @@ fn ratatui_color_to_vg(color: ratatui::style::Color) -> Option<vg::Color> {
     }
 }
 
-fn apply_theme(
-    terminal: &mut Terminal<'_, '_>,
-    shell_icon: tab_bar::ShellIcon,
-) -> anyhow::Result<()> {
+fn apply_theme(terminal: &mut VtTerminal, shell_icon: tab_bar::ShellIcon) {
     let default_bg = if shell_icon == tab_bar::ShellIcon::PowerShell {
         POWERSHELL_EVEN_BLOCK_BG
     } else {
         EVEN_BLOCK_BG
     };
-    terminal
-        .set_default_fg_color(Some(RgbColor {
-            r: 0xCD,
-            g: 0xD6,
-            b: 0xF4,
-        }))?
-        .set_default_bg_color(Some(default_bg))?
-        .set_default_cursor_color(Some(RgbColor {
-            r: 0xF5,
-            g: 0xE0,
-            b: 0xDC,
-        }))?;
-
-    let mut palette = terminal.default_color_palette()?;
-    let colors = [
-        (PaletteIndex::BLACK, (0x45, 0x47, 0x5A)),
-        (PaletteIndex::RED, (0xF3, 0x8B, 0xA8)),
-        (PaletteIndex::GREEN, (0xA6, 0xE3, 0xA1)),
-        (PaletteIndex::YELLOW, (0xF9, 0xE2, 0xAF)),
-        (PaletteIndex::BLUE, (0x89, 0xB4, 0xFA)),
-        (PaletteIndex::MAGENTA, (0xF5, 0xC2, 0xE7)),
-        (PaletteIndex::CYAN, (0x94, 0xE2, 0xD5)),
-        (PaletteIndex::WHITE, (0xBA, 0xC2, 0xDE)),
-        (PaletteIndex::BRIGHT_BLACK, (0x58, 0x5B, 0x70)),
-        (PaletteIndex::BRIGHT_RED, (0xF3, 0x8B, 0xA8)),
-        (PaletteIndex::BRIGHT_GREEN, (0xA6, 0xE3, 0xA1)),
-        (PaletteIndex::BRIGHT_YELLOW, (0xF9, 0xE2, 0xAF)),
-        (PaletteIndex::BRIGHT_BLUE, (0x89, 0xB4, 0xFA)),
-        (PaletteIndex::BRIGHT_MAGENTA, (0xF5, 0xC2, 0xE7)),
-        (PaletteIndex::BRIGHT_CYAN, (0x94, 0xE2, 0xD5)),
-        (PaletteIndex::BRIGHT_WHITE, (0xA6, 0xAD, 0xC8)),
+    let fg = RgbColor {
+        r: 0xCD,
+        g: 0xD6,
+        b: 0xF4,
+    };
+    let cursor = RgbColor {
+        r: 0xF5,
+        g: 0xE0,
+        b: 0xDC,
+    };
+    let palette = [
+        RgbColor { r: 0x45, g: 0x47, b: 0x5A },
+        RgbColor { r: 0xF3, g: 0x8B, b: 0xA8 },
+        RgbColor { r: 0xA6, g: 0xE3, b: 0xA1 },
+        RgbColor { r: 0xF9, g: 0xE2, b: 0xAF },
+        RgbColor { r: 0x89, g: 0xB4, b: 0xFA },
+        RgbColor { r: 0xF5, g: 0xC2, b: 0xE7 },
+        RgbColor { r: 0x94, g: 0xE2, b: 0xD5 },
+        RgbColor { r: 0xBA, g: 0xC2, b: 0xDE },
+        RgbColor { r: 0x58, g: 0x5B, b: 0x70 },
+        RgbColor { r: 0xF3, g: 0x8B, b: 0xA8 },
+        RgbColor { r: 0xA6, g: 0xE3, b: 0xA1 },
+        RgbColor { r: 0xF9, g: 0xE2, b: 0xAF },
+        RgbColor { r: 0x89, g: 0xB4, b: 0xFA },
+        RgbColor { r: 0xF5, g: 0xC2, b: 0xE7 },
+        RgbColor { r: 0x94, g: 0xE2, b: 0xD5 },
+        RgbColor { r: 0xA6, g: 0xAD, b: 0xC8 },
     ];
-    for (idx, (r, g, b)) in colors {
-        palette.set(idx, RgbColor { r, g, b });
-    }
-    terminal.set_default_color_palette(Some(palette))?;
-    Ok(())
+    terminal.set_theme(fg, default_bg, cursor, palette);
 }

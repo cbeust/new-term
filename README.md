@@ -1,6 +1,6 @@
 # NewTerm
 
-A modern, keyboard-first terminal emulator written in Rust, powered by [`libghostty-vt`](https://crates.io/crates/libghostty-vt), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
+A modern, keyboard-first terminal emulator written in Rust, powered by [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
 
 `NewTerm` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, supports multiple shells (e.g. bash and PowerShell) with per-tab icons and themes, and overlays Ratatui-rendered text-mode popups for smart Tab completion, interactive command history, and multi-shell tab selection.
 
@@ -237,12 +237,11 @@ Font size changes apply across the terminal output, input bar, and right sidebar
 ### Prerequisites
 - Rust toolchain (`cargo` / `rustc`)
 - `git` and `bash` (on Windows, Git Bash / MSYS2 `bash.exe` and Windows PowerShell / `pwsh` are detected automatically and configured in `config.json`; set `NEWTERM_SHELL` to override)
-- **Zig `0.15.2`** (required by `libghostty-vt-sys`): `build.rs` automatically downloads, SHA-256-verifies, and installs Zig `0.15.2` into `$CARGO_HOME` if `zig` is not already on `PATH`. *(Note: on a fresh machine without `zig`, Cargo runs dependency build scripts in parallel with `build.rs`; if the first `cargo build` fails before Zig finishes downloading, simply re-run `cargo build`.)*
+- Pure Rust terminal emulation (`alacritty_terminal`) — no Zig compiler or external runtime DLL required!
 
 ### Alternative Install Methods
-On Windows, `ghostty-vt.dll` is embedded and delay-loaded automatically so no sidecar DLL is needed.
 
-Prebuilt binary via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (skips compiling Ghostty/Skia):
+Prebuilt binary via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (skips compiling Skia):
 ```bash
 cargo binstall NewTerm
 ```

@@ -1,40 +1,17 @@
-use libghostty_vt::key;
-use libghostty_vt::paste;
-use libghostty_vt::terminal::{Mode, ScrollViewport, Terminal};
 use vizia::prelude::{Code, Modifiers};
+
+use crate::vt::{ScrollViewport, VtTerminal};
 
 /// Encode a Vizia `KeyDown` event into terminal escape sequences when it is a
 /// special/navigation key or has `Ctrl`/`Alt` modifiers held.
-pub fn encode_key_down(
-    code: Code,
-    mods: Modifiers,
-    terminal: &mut Terminal<'_, '_>,
-    encoder: &mut key::Encoder<'_>,
-    key_event: &mut key::Event<'_>,
-) -> Vec<u8> {
+pub fn encode_key_down(code: Code, mods: Modifiers, terminal: &mut VtTerminal) -> Vec<u8> {
     if !mods.ctrl() && !mods.alt() && !is_special_code(code) {
         return Vec::new();
     }
 
-    let (mapped_key, unshifted) = map_code(code);
-    if mapped_key == key::Key::Unidentified {
-        return Vec::new();
-    }
-
-    encoder.set_options_from_terminal(terminal);
-    key_event
-        .set_action(key::Action::Press)
-        .set_key(mapped_key)
-        .set_mods(map_mods(mods))
-        .set_utf8::<&str>(None);
-    if let Some(ch) = unshifted {
-        key_event.set_unshifted_codepoint(ch);
-    } else {
-        key_event.set_unshifted_codepoint('\0');
-    }
-
-    let mut out = Vec::new();
-    let _ = encoder.encode_to_vec(key_event, &mut out);
+    let app_cursor = terminal.app_cursor();
+    let mod_param = xterm_mod_param(mods);
+    let out = encode_code_bytes(code, mods, app_cursor, mod_param);
     if !out.is_empty() {
         terminal.scroll_viewport(ScrollViewport::Bottom);
     }
@@ -43,11 +20,7 @@ pub fn encode_key_down(
 
 /// Encode a Vizia `CharInput` character into UTF-8 bytes for the PTY,
 /// ignoring control characters and modified chords already handled by `KeyDown`.
-pub fn encode_char_input(
-    ch: char,
-    mods: Modifiers,
-    terminal: &mut Terminal<'_, '_>,
-) -> Vec<u8> {
+pub fn encode_char_input(ch: char, mods: Modifiers, terminal: &mut VtTerminal) -> Vec<u8> {
     if ch.is_control() || mods.ctrl() || mods.alt() || mods.logo() {
         return Vec::new();
     }
@@ -60,27 +33,22 @@ pub fn encode_char_input(
     bytes
 }
 
-/// Encode pasted text using `libghostty_vt::paste::encode`, honoring DEC mode 2004.
-pub fn encode_paste(text: &str, terminal: &mut Terminal<'_, '_>) -> Vec<u8> {
+/// Encode pasted text, normalizing line endings and honoring DEC mode 2004 (bracketed paste).
+pub fn encode_paste(text: &str, terminal: &mut VtTerminal) -> Vec<u8> {
     if text.is_empty() {
         return Vec::new();
     }
 
-    let bracketed = terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
-    let mut input = text.as_bytes().to_vec();
-    let mut buf = vec![0u8; input.len() + 32];
-
-    let out = match paste::encode(&mut input, bracketed, &mut buf) {
-        Ok(len) => buf[..len].to_vec(),
-        Err(libghostty_vt::Error::OutOfSpace { required }) => {
-            buf.resize(required, 0);
-            let mut retry_input = text.as_bytes().to_vec();
-            match paste::encode(&mut retry_input, bracketed, &mut buf) {
-                Ok(len) => buf[..len].to_vec(),
-                Err(_) => Vec::new(),
-            }
-        }
-        Err(_) => Vec::new(),
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let out = if terminal.bracketed_paste() {
+        let sanitized = normalized.replace("\x1b[201~", "");
+        let mut bytes = Vec::with_capacity(sanitized.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(sanitized.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        normalized.into_bytes()
     };
 
     if !out.is_empty() {
@@ -89,21 +57,210 @@ pub fn encode_paste(text: &str, terminal: &mut Terminal<'_, '_>) -> Vec<u8> {
     out
 }
 
-fn map_mods(mods: Modifiers) -> key::Mods {
-    let mut out = key::Mods::empty();
+fn xterm_mod_param(mods: Modifiers) -> u8 {
+    let mut param = 1u8;
     if mods.shift() {
-        out |= key::Mods::SHIFT;
-    }
-    if mods.ctrl() {
-        out |= key::Mods::CTRL;
+        param += 1;
     }
     if mods.alt() {
-        out |= key::Mods::ALT;
+        param += 2;
     }
-    if mods.logo() {
-        out |= key::Mods::SUPER;
+    if mods.ctrl() {
+        param += 4;
     }
-    out
+    param
+}
+
+fn encode_code_bytes(code: Code, mods: Modifiers, app_cursor: bool, mod_param: u8) -> Vec<u8> {
+    let has_mod = mod_param > 1;
+    let csi_final = |final_byte: u8| -> Vec<u8> {
+        if has_mod {
+            format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
+        } else if app_cursor {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
+    };
+    let csi_tilde = |num: u8| -> Vec<u8> {
+        if has_mod {
+            format!("\x1b[{num};{mod_param}~").into_bytes()
+        } else {
+            format!("\x1b[{num}~").into_bytes()
+        }
+    };
+    let ss3_or_mod = |final_byte: u8| -> Vec<u8> {
+        if has_mod {
+            format!("\x1b[1;{mod_param}{}", final_byte as char).into_bytes()
+        } else {
+            vec![0x1b, b'O', final_byte]
+        }
+    };
+
+    match code {
+        Code::Enter | Code::NumpadEnter => {
+            if mods.alt() {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        Code::Backspace => {
+            let b = if mods.ctrl() { 0x08 } else { 0x7f };
+            if mods.alt() { vec![0x1b, b] } else { vec![b] }
+        }
+        Code::Tab => {
+            if mods.shift() {
+                b"\x1b[Z".to_vec()
+            } else if mods.alt() {
+                b"\x1b\t".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        Code::Escape => b"\x1b".to_vec(),
+        Code::ArrowUp => csi_final(b'A'),
+        Code::ArrowDown => csi_final(b'B'),
+        Code::ArrowRight => csi_final(b'C'),
+        Code::ArrowLeft => csi_final(b'D'),
+        Code::Home => csi_final(b'H'),
+        Code::End => csi_final(b'F'),
+        Code::Insert => csi_tilde(2),
+        Code::Delete => csi_tilde(3),
+        Code::PageUp => csi_tilde(5),
+        Code::PageDown => csi_tilde(6),
+        Code::F1 => ss3_or_mod(b'P'),
+        Code::F2 => ss3_or_mod(b'Q'),
+        Code::F3 => ss3_or_mod(b'R'),
+        Code::F4 => ss3_or_mod(b'S'),
+        Code::F5 => csi_tilde(15),
+        Code::F6 => csi_tilde(17),
+        Code::F7 => csi_tilde(18),
+        Code::F8 => csi_tilde(19),
+        Code::F9 => csi_tilde(20),
+        Code::F10 => csi_tilde(21),
+        Code::F11 => csi_tilde(23),
+        Code::F12 => csi_tilde(24),
+        _ => encode_modified_ascii(code, mods),
+    }
+}
+
+fn encode_modified_ascii(code: Code, mods: Modifiers) -> Vec<u8> {
+    if !mods.ctrl() && !mods.alt() {
+        return Vec::new();
+    }
+
+    if mods.ctrl() {
+        if let Some(ctrl_byte) = ctrl_code_byte(code) {
+            return if mods.alt() {
+                vec![0x1b, ctrl_byte]
+            } else {
+                vec![ctrl_byte]
+            };
+        }
+    }
+
+    if mods.alt()
+        && let Some(ch) = plain_ascii_char(code, mods.shift())
+    {
+        return vec![0x1b, ch as u8];
+    }
+
+    Vec::new()
+}
+
+fn ctrl_code_byte(code: Code) -> Option<u8> {
+    let b = match code {
+        Code::KeyA => 0x01,
+        Code::KeyB => 0x02,
+        Code::KeyC => 0x03,
+        Code::KeyD => 0x04,
+        Code::KeyE => 0x05,
+        Code::KeyF => 0x06,
+        Code::KeyG => 0x07,
+        Code::KeyH => 0x08,
+        Code::KeyI => 0x09,
+        Code::KeyJ => 0x0a,
+        Code::KeyK => 0x0b,
+        Code::KeyL => 0x0c,
+        Code::KeyM => 0x0d,
+        Code::KeyN => 0x0e,
+        Code::KeyO => 0x0f,
+        Code::KeyP => 0x10,
+        Code::KeyQ => 0x11,
+        Code::KeyR => 0x12,
+        Code::KeyS => 0x13,
+        Code::KeyT => 0x14,
+        Code::KeyU => 0x15,
+        Code::KeyV => 0x16,
+        Code::KeyW => 0x17,
+        Code::KeyX => 0x18,
+        Code::KeyY => 0x19,
+        Code::KeyZ => 0x1a,
+        Code::Space | Code::Digit2 => 0x00,
+        Code::BracketLeft => 0x1b,
+        Code::Backslash => 0x1c,
+        Code::BracketRight => 0x1d,
+        Code::Digit6 => 0x1e,
+        Code::Minus | Code::Slash => 0x1f,
+        _ => return None,
+    };
+    Some(b)
+}
+
+fn plain_ascii_char(code: Code, shift: bool) -> Option<char> {
+    let (lower, upper) = match code {
+        Code::KeyA => ('a', 'A'),
+        Code::KeyB => ('b', 'B'),
+        Code::KeyC => ('c', 'C'),
+        Code::KeyD => ('d', 'D'),
+        Code::KeyE => ('e', 'E'),
+        Code::KeyF => ('f', 'F'),
+        Code::KeyG => ('g', 'G'),
+        Code::KeyH => ('h', 'H'),
+        Code::KeyI => ('i', 'I'),
+        Code::KeyJ => ('j', 'J'),
+        Code::KeyK => ('k', 'K'),
+        Code::KeyL => ('l', 'L'),
+        Code::KeyM => ('m', 'M'),
+        Code::KeyN => ('n', 'N'),
+        Code::KeyO => ('o', 'O'),
+        Code::KeyP => ('p', 'P'),
+        Code::KeyQ => ('q', 'Q'),
+        Code::KeyR => ('r', 'R'),
+        Code::KeyS => ('s', 'S'),
+        Code::KeyT => ('t', 'T'),
+        Code::KeyU => ('u', 'U'),
+        Code::KeyV => ('v', 'V'),
+        Code::KeyW => ('w', 'W'),
+        Code::KeyX => ('x', 'X'),
+        Code::KeyY => ('y', 'Y'),
+        Code::KeyZ => ('z', 'Z'),
+        Code::Digit0 => ('0', ')'),
+        Code::Digit1 => ('1', '!'),
+        Code::Digit2 => ('2', '@'),
+        Code::Digit3 => ('3', '#'),
+        Code::Digit4 => ('4', '$'),
+        Code::Digit5 => ('5', '%'),
+        Code::Digit6 => ('6', '^'),
+        Code::Digit7 => ('7', '&'),
+        Code::Digit8 => ('8', '*'),
+        Code::Digit9 => ('9', '('),
+        Code::Space => (' ', ' '),
+        Code::Minus => ('-', '_'),
+        Code::Equal => ('=', '+'),
+        Code::BracketLeft => ('[', '{'),
+        Code::BracketRight => (']', '}'),
+        Code::Backslash => ('\\', '|'),
+        Code::Semicolon => (';', ':'),
+        Code::Quote => ('\'', '"'),
+        Code::Comma => (',', '<'),
+        Code::Period => ('.', '>'),
+        Code::Slash => ('/', '?'),
+        Code::Backquote => ('`', '~'),
+        _ => return None,
+    };
+    Some(if shift { upper } else { lower })
 }
 
 fn is_special_code(code: Code) -> bool {
@@ -136,101 +293,5 @@ fn is_special_code(code: Code) -> bool {
             | Code::F10
             | Code::F11
             | Code::F12
-            | Code::F13
-            | Code::F14
-            | Code::F15
-            | Code::F16
-            | Code::F17
-            | Code::F18
-            | Code::F19
-            | Code::F20
     )
-}
-
-fn map_code(code: Code) -> (key::Key, Option<char>) {
-    match code {
-        Code::KeyA => (key::Key::A, Some('a')),
-        Code::KeyB => (key::Key::B, Some('b')),
-        Code::KeyC => (key::Key::C, Some('c')),
-        Code::KeyD => (key::Key::D, Some('d')),
-        Code::KeyE => (key::Key::E, Some('e')),
-        Code::KeyF => (key::Key::F, Some('f')),
-        Code::KeyG => (key::Key::G, Some('g')),
-        Code::KeyH => (key::Key::H, Some('h')),
-        Code::KeyI => (key::Key::I, Some('i')),
-        Code::KeyJ => (key::Key::J, Some('j')),
-        Code::KeyK => (key::Key::K, Some('k')),
-        Code::KeyL => (key::Key::L, Some('l')),
-        Code::KeyM => (key::Key::M, Some('m')),
-        Code::KeyN => (key::Key::N, Some('n')),
-        Code::KeyO => (key::Key::O, Some('o')),
-        Code::KeyP => (key::Key::P, Some('p')),
-        Code::KeyQ => (key::Key::Q, Some('q')),
-        Code::KeyR => (key::Key::R, Some('r')),
-        Code::KeyS => (key::Key::S, Some('s')),
-        Code::KeyT => (key::Key::T, Some('t')),
-        Code::KeyU => (key::Key::U, Some('u')),
-        Code::KeyV => (key::Key::V, Some('v')),
-        Code::KeyW => (key::Key::W, Some('w')),
-        Code::KeyX => (key::Key::X, Some('x')),
-        Code::KeyY => (key::Key::Y, Some('y')),
-        Code::KeyZ => (key::Key::Z, Some('z')),
-        Code::Digit0 => (key::Key::Digit0, Some('0')),
-        Code::Digit1 => (key::Key::Digit1, Some('1')),
-        Code::Digit2 => (key::Key::Digit2, Some('2')),
-        Code::Digit3 => (key::Key::Digit3, Some('3')),
-        Code::Digit4 => (key::Key::Digit4, Some('4')),
-        Code::Digit5 => (key::Key::Digit5, Some('5')),
-        Code::Digit6 => (key::Key::Digit6, Some('6')),
-        Code::Digit7 => (key::Key::Digit7, Some('7')),
-        Code::Digit8 => (key::Key::Digit8, Some('8')),
-        Code::Digit9 => (key::Key::Digit9, Some('9')),
-        Code::Space => (key::Key::Space, Some(' ')),
-        Code::Minus => (key::Key::Minus, Some('-')),
-        Code::Equal => (key::Key::Equal, Some('=')),
-        Code::BracketLeft => (key::Key::BracketLeft, Some('[')),
-        Code::BracketRight => (key::Key::BracketRight, Some(']')),
-        Code::Backslash => (key::Key::Backslash, Some('\\')),
-        Code::Semicolon => (key::Key::Semicolon, Some(';')),
-        Code::Quote => (key::Key::Quote, Some('\'')),
-        Code::Comma => (key::Key::Comma, Some(',')),
-        Code::Period => (key::Key::Period, Some('.')),
-        Code::Slash => (key::Key::Slash, Some('/')),
-        Code::Backquote => (key::Key::Backquote, Some('`')),
-        Code::Enter | Code::NumpadEnter => (key::Key::Enter, None),
-        Code::Backspace => (key::Key::Backspace, None),
-        Code::Tab => (key::Key::Tab, None),
-        Code::Escape => (key::Key::Escape, None),
-        Code::Insert => (key::Key::Insert, None),
-        Code::Delete => (key::Key::Delete, None),
-        Code::Home => (key::Key::Home, None),
-        Code::End => (key::Key::End, None),
-        Code::PageUp => (key::Key::PageUp, None),
-        Code::PageDown => (key::Key::PageDown, None),
-        Code::ArrowUp => (key::Key::ArrowUp, None),
-        Code::ArrowDown => (key::Key::ArrowDown, None),
-        Code::ArrowLeft => (key::Key::ArrowLeft, None),
-        Code::ArrowRight => (key::Key::ArrowRight, None),
-        Code::F1 => (key::Key::F1, None),
-        Code::F2 => (key::Key::F2, None),
-        Code::F3 => (key::Key::F3, None),
-        Code::F4 => (key::Key::F4, None),
-        Code::F5 => (key::Key::F5, None),
-        Code::F6 => (key::Key::F6, None),
-        Code::F7 => (key::Key::F7, None),
-        Code::F8 => (key::Key::F8, None),
-        Code::F9 => (key::Key::F9, None),
-        Code::F10 => (key::Key::F10, None),
-        Code::F11 => (key::Key::F11, None),
-        Code::F12 => (key::Key::F12, None),
-        Code::F13 => (key::Key::F13, None),
-        Code::F14 => (key::Key::F14, None),
-        Code::F15 => (key::Key::F15, None),
-        Code::F16 => (key::Key::F16, None),
-        Code::F17 => (key::Key::F17, None),
-        Code::F18 => (key::Key::F18, None),
-        Code::F19 => (key::Key::F19, None),
-        Code::F20 => (key::Key::F20, None),
-        _ => (key::Key::Unidentified, None),
-    }
 }

@@ -1,10 +1,8 @@
-use libghostty_vt::Terminal;
-use libghostty_vt::screen::CellWide;
-use libghostty_vt::terminal::{Point, PointCoordinate};
 use vizia::prelude::{BoundingBox, Canvas};
 use vizia::vg;
 
 use crate::fonts::MonoFonts;
+use crate::vt::VtTerminal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -26,7 +24,7 @@ impl SearchState {
         self.open
     }
 
-    pub fn open(&mut self, terminal: &Terminal<'_, '_>) -> Option<u64> {
+    pub fn open(&mut self, terminal: &VtTerminal) -> Option<u64> {
         self.open = true;
         self.recompute(terminal)
     }
@@ -37,12 +35,12 @@ impl SearchState {
         self.current = 0;
     }
 
-    pub fn push_char(&mut self, ch: char, terminal: &Terminal<'_, '_>) -> Option<u64> {
+    pub fn push_char(&mut self, ch: char, terminal: &VtTerminal) -> Option<u64> {
         self.query.push(ch);
         self.recompute(terminal)
     }
 
-    pub fn push_str(&mut self, s: &str, terminal: &Terminal<'_, '_>) -> Option<u64> {
+    pub fn push_str(&mut self, s: &str, terminal: &VtTerminal) -> Option<u64> {
         let sanitized: String = s
             .chars()
             .filter(|ch| !ch.is_control())
@@ -54,7 +52,7 @@ impl SearchState {
         self.recompute(terminal)
     }
 
-    pub fn backspace(&mut self, terminal: &Terminal<'_, '_>) -> Option<u64> {
+    pub fn backspace(&mut self, terminal: &VtTerminal) -> Option<u64> {
         self.query.pop();
         self.recompute(terminal)
     }
@@ -83,7 +81,7 @@ impl SearchState {
         self.current
     }
 
-    fn recompute(&mut self, terminal: &Terminal<'_, '_>) -> Option<u64> {
+    fn recompute(&mut self, terminal: &VtTerminal) -> Option<u64> {
         if self.query.is_empty() {
             self.matches.clear();
             self.current = 0;
@@ -203,47 +201,21 @@ impl SearchState {
 }
 
 /// Find all case-insensitive occurrences of `query` across the terminal's scrollback and active screen.
-pub fn find_matches_in_terminal(terminal: &Terminal<'_, '_>, query: &str) -> Vec<SearchMatch> {
+pub fn find_matches_in_terminal(terminal: &VtTerminal, query: &str) -> Vec<SearchMatch> {
     let needle: Vec<char> = query.to_lowercase().chars().collect();
     if needle.is_empty() {
         return Vec::new();
     }
 
-    let Ok(cols) = terminal.cols() else {
-        return Vec::new();
-    };
-    let Ok(active_rows) = terminal.rows() else {
-        return Vec::new();
-    };
-    let scrollback_rows = terminal.scrollback_rows().unwrap_or(0) as u64;
-    let total_rows = scrollback_rows + u64::from(active_rows);
+    let scrollback_rows = terminal.scrollback_rows() as u64;
+    let total_rows = scrollback_rows + u64::from(terminal.rows());
 
     let mut results = Vec::new();
-    let mut row_chars: Vec<(u16, char)> = Vec::with_capacity(usize::from(cols));
-    let mut buf = ['\0'; 16];
 
     for screen_y in 0..total_rows {
-        let Ok(y_u32) = u32::try_from(screen_y) else {
-            break;
+        let Some(row_chars) = terminal.screen_row_chars(screen_y) else {
+            continue;
         };
-        row_chars.clear();
-        for x in 0..cols {
-            let Ok(grid_ref) = terminal.grid_ref(Point::Screen(PointCoordinate { x, y: y_u32 }))
-            else {
-                row_chars.push((x, ' '));
-                continue;
-            };
-            if let Ok(cell) = grid_ref.cell()
-                && cell.wide().ok() == Some(CellWide::SpacerTail)
-            {
-                continue;
-            }
-            let ch = match grid_ref.graphemes(&mut buf) {
-                Ok(n) if n > 0 => buf[0].to_lowercase().next().unwrap_or(buf[0]),
-                _ => ' ',
-            };
-            row_chars.push((x, ch));
-        }
 
         if row_chars.len() < needle.len() {
             continue;

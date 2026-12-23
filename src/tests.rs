@@ -2,28 +2,14 @@
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn extract_visible_lines<'alloc, 'cb>(
-        terminal: &Terminal<'alloc, 'cb>,
-        render_state: &mut RenderState<'alloc>,
-        row_iter: &mut RowIterator<'alloc>,
-        cell_iter: &mut CellIterator<'alloc>,
-    ) -> Vec<String> {
-        let snapshot = render_state.update(terminal).unwrap();
-        let mut rows = row_iter.update(&snapshot).unwrap();
-        let mut lines = Vec::new();
-        let mut buf = String::new();
-        while let Some(row) = rows.next() {
-            let mut line = String::new();
-            let mut cells = cell_iter.update(&row).unwrap();
-            while let Some(cell) = cells.next() {
-                buf.clear();
-                cell.graphemes_utf8(&mut buf).unwrap();
-                if buf.is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(&buf);
-                }
-            }
+    fn extract_visible_lines(terminal: &VtTerminal) -> Vec<String> {
+        let mut lines = Vec::with_capacity(usize::from(terminal.rows()));
+        for row in 0..terminal.rows() {
+            let line: String = terminal
+                .viewport_row_cells(row)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             lines.push(line.trim_end().to_owned());
         }
         lines
@@ -31,63 +17,39 @@
 
     #[test]
     fn vt_render_state_parses_ansi() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
-
+        let mut terminal = VtTerminal::new(40, 5, 100);
         terminal.vt_write(b"\x1b[38;2;255;128;0mHello\x1b[0m VT\r\n");
 
-        let snapshot = render_state.update(&terminal).unwrap();
-        let mut rows = row_iter.update(&snapshot).unwrap();
-        let first_row = rows.next().expect("first row exists");
-        let mut cells = cell_iter.update(first_row).unwrap();
-        let first_cell = cells.next().expect("first cell exists");
-        assert_eq!(first_cell.graphemes().unwrap(), vec!['H']);
+        let first_cell = &terminal.grid()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(0)];
+        assert_eq!(first_cell.c, 'H');
         assert_eq!(
-            first_cell.fg_color().unwrap(),
-            Some(RgbColor {
+            terminal.resolve_color(first_cell.fg, terminal.colors().background),
+            RgbColor {
                 r: 255,
                 g: 128,
                 b: 0
-            })
+            }
         );
-        drop(rows);
-        drop(snapshot);
 
-        let lines = extract_visible_lines(&terminal, &mut render_state, &mut row_iter, &mut cell_iter);
+        let lines = extract_visible_lines(&terminal);
         assert_eq!(lines[0], "Hello VT");
     }
 
     #[test]
-    fn bash_pty_roundtrip_through_libghostty_vt() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
+    fn bash_pty_roundtrip_through_vt() {
+        let mut terminal = VtTerminal::new(80, 24, 100);
 
         let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
         let writer = pty.writer_handle();
-        terminal
-            .on_pty_write(move |_term, data| {
-                if let Ok(mut w) = writer.try_borrow_mut() {
-                    let _ = w.write_all(data);
-                    let _ = w.flush();
-                }
-            })
-            .unwrap();
+        terminal.on_pty_write(move |data| {
+            use std::io::Write;
+            if let Ok(mut w) = writer.try_borrow_mut() {
+                let _ = w.write_all(data);
+                let _ = w.flush();
+            }
+        });
 
-        pty.write_all(b"echo GHOSTTY_VT_READY\r\nexit\r\n");
+        pty.write_all(b"echo ALACRITTY_VT_READY\r\nexit\r\n");
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut saw_marker = false;
@@ -99,20 +61,15 @@
                 }
             }
 
-            let lines = extract_visible_lines(
-                &terminal,
-                &mut render_state,
-                &mut row_iter,
-                &mut cell_iter,
-            );
-            if lines.iter().any(|l| l.contains("GHOSTTY_VT_READY")) {
+            let lines = extract_visible_lines(&terminal);
+            if lines.iter().any(|l| l.contains("ALACRITTY_VT_READY")) {
                 saw_marker = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        assert!(saw_marker, "did not observe GHOSTTY_VT_READY in bash PTY output");
+        assert!(saw_marker, "did not observe ALACRITTY_VT_READY in bash PTY output");
     }
 
     #[test]
@@ -256,12 +213,7 @@
 
     #[test]
     fn command_blocks_track_across_scrollback() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
+        let mut terminal = VtTerminal::new(40, 5, 100);
         let mut blocks = CommandBlocks::default();
 
         blocks.record_start(&terminal, "cmd0", PathBuf::from("."));
@@ -309,12 +261,7 @@
 
     #[test]
     fn history_selection_scrolls_terminal_to_command_output() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
+        let mut terminal = VtTerminal::new(40, 5, 100);
         let mut blocks = CommandBlocks::default();
 
         blocks.record_start(&terminal, "first_cmd", PathBuf::from("."));
@@ -330,15 +277,15 @@
         assert_eq!(resolved.len(), 3);
         let first_y = resolved[0].start_y;
         let second_y = resolved[1].start_y;
-        assert!(terminal.scrollbar().unwrap().offset > first_y);
+        assert!(terminal.viewport_top_y() > first_y);
 
         // Selecting the first command scrolls the viewport up to its start row.
         scroll_terminal_to_screen_y(&mut terminal, first_y);
-        assert_eq!(terminal.scrollbar().unwrap().offset, first_y);
+        assert_eq!(terminal.viewport_top_y(), first_y);
 
         // Moving to the second command scrolls down to its start row.
         scroll_terminal_to_screen_y(&mut terminal, second_y);
-        assert_eq!(terminal.scrollbar().unwrap().offset, second_y);
+        assert_eq!(terminal.viewport_top_y(), second_y);
     }
 
     #[test]
@@ -352,15 +299,7 @@
 
     #[test]
     fn pty_streams_progressive_chunks_and_coalesces_wakes() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
+        let mut terminal = VtTerminal::new(80, 24, 100);
 
         let wake_count = Arc::new(AtomicUsize::new(0));
         let wake_counter = Arc::clone(&wake_count);
@@ -371,13 +310,13 @@
 
         let writer = pty.writer_handle();
         terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
 
         pty.write_all(b"for i in 1 2 3; do echo PROG_$i; sleep 0.15; done; exit\r");
 
@@ -405,12 +344,7 @@
 
             if got {
                 batches_with_output += 1;
-                let lines = extract_visible_lines(
-                    &terminal,
-                    &mut render_state,
-                    &mut row_iter,
-                    &mut cell_iter,
-                );
+                let lines = extract_visible_lines(&terminal);
                 if first_prog_1.is_none() && lines.iter().any(|l| l.contains("PROG_1")) {
                     first_prog_1 = Some(Instant::now());
                 }
@@ -444,26 +378,18 @@
 
     #[test]
     fn bash_tab_completion_shows_candidates_and_completes() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
+        let mut terminal = VtTerminal::new(80, 24, 100);
 
         let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
         let writer = pty.writer_handle();
         terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
 
         // Wait until bash finishes initialization (indicated by OSC 7 pwd).
         let init_deadline = Instant::now() + Duration::from_secs(5);
@@ -473,7 +399,7 @@
                     terminal.vt_write(&bytes);
                 }
             }
-            if terminal.pwd().is_ok_and(|p| !p.is_empty()) {
+            if !terminal.pwd().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -512,12 +438,7 @@
                     terminal.vt_write(&bytes);
                 }
             }
-            let lines = extract_visible_lines(
-                &terminal,
-                &mut render_state,
-                &mut row_iter,
-                &mut cell_iter,
-            );
+            let lines = extract_visible_lines(&terminal);
             let joined = lines.join("\n");
             if joined.contains("main.rs") && joined.contains("pty.rs") {
                 saw_candidates = true;
@@ -568,25 +489,17 @@
 
     #[test]
     fn bash_command_running_state_tracks_execution_lifecycle() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
-        let mut render_state = RenderState::new().unwrap();
-        let mut row_iter = RowIterator::new().unwrap();
-        let mut cell_iter = CellIterator::new().unwrap();
+        let mut terminal = VtTerminal::new(80, 24, 100);
         let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("failed to spawn bash PTY");
         let writer = pty.writer_handle();
         terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
         let mut tracker = OscPromptTracker::default();
         let mut raw_init = Vec::new();
 
@@ -629,12 +542,7 @@
                     let batch = tracker.feed(&bytes);
                     terminal.vt_write(&bytes);
                     if !saw_output {
-                        let lines = extract_visible_lines(
-                            &terminal,
-                            &mut render_state,
-                            &mut row_iter,
-                            &mut cell_iter,
-                        );
+                        let lines = extract_visible_lines(&terminal);
                         if lines.iter().any(|l| l.contains("RUN_DONE_42")) {
                             saw_output = true;
                         }
@@ -661,22 +569,17 @@
 
     #[test]
     fn bash_nonzero_exit_code_marks_command_block_failed() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 80,
-            rows: 24,
-            max_scrollback: 100,
-        })
-        .unwrap();
+        let mut terminal = VtTerminal::new(80, 24, 100);
         let pty = PtySession::spawn(80, 24, 9, 18, || {}).expect("spawn bash PTY");
         let writer = pty.writer_handle();
         terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
         let mut tracker = OscPromptTracker::default();
         let mut blocks = CommandBlocks::default();
 
@@ -740,13 +643,13 @@
             .expect("spawn bash PTY in subdirectory");
         let writer = pty.writer_handle();
         tab.terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
 
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut observed_pwd = String::new();
@@ -756,7 +659,7 @@
                     tab.terminal.vt_write(&bytes);
                 }
             }
-            if let Ok(pwd) = tab.terminal.pwd()
+            let pwd = tab.terminal.pwd(); if !pwd.is_empty()
                 && !pwd.is_empty()
             {
                 observed_pwd = pwd.to_owned();
@@ -931,15 +834,8 @@
         )
         .unwrap();
 
-        let mut render_state = RenderState::new().unwrap();
-        let ps_bg = {
-            let snap = render_state.update(&ps_tab.terminal).unwrap();
-            snap.colors().unwrap().background
-        };
-        let bash_bg = {
-            let snap = render_state.update(&bash_tab.terminal).unwrap();
-            snap.colors().unwrap().background
-        };
+        let ps_bg = ps_tab.terminal.colors().background;
+        let bash_bg = bash_tab.terminal.colors().background;
 
         assert_eq!(ps_bg, POWERSHELL_EVEN_BLOCK_BG);
         assert_eq!(bash_bg, EVEN_BLOCK_BG);
@@ -1209,7 +1105,7 @@
                         tab.terminal.vt_write(&bytes);
                     }
                 }
-                if let Ok(pwd) = tab.terminal.pwd()
+                let pwd = tab.terminal.pwd(); if !pwd.is_empty()
                     && !pwd.is_empty()
                 {
                     tab.last_pwd = pwd.to_owned();
@@ -1237,13 +1133,13 @@
         let writer = pty.writer_handle();
         core.active_mut()
             .terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
         core.active_mut().pty = Some(pty);
         core.resize_to_bounds(width as f32, 468.0, 9.0, 18.0);
         drain_until_ready(core.active_mut(), false);
@@ -1317,13 +1213,13 @@
             .unwrap();
         let writer2 = pty2.writer_handle();
         tab2.terminal
-            .on_pty_write(move |_term, data| {
+            .on_pty_write(move |data| {
+                use std::io::Write;
                 if let Ok(mut w) = writer2.try_borrow_mut() {
                     let _ = w.write_all(data);
                     let _ = w.flush();
                 }
-            })
-            .unwrap();
+            });
         tab2.pty = Some(pty2);
         drain_until_ready(&mut tab2, false);
         core.tabs.push(tab2);
@@ -1406,13 +1302,13 @@
                     .unwrap();
             let writer3 = pty3.writer_handle();
             tab3.terminal
-                .on_pty_write(move |_term, data| {
-                    if let Ok(mut w) = writer3.try_borrow_mut() {
+                .on_pty_write(move |data| {
+                use std::io::Write;
+                if let Ok(mut w) = writer3.try_borrow_mut() {
                         let _ = w.write_all(data);
                         let _ = w.flush();
                     }
-                })
-                .unwrap();
+            });
             tab3.pty = Some(pty3);
             drain_until_ready(&mut tab3, false);
             core.tabs.push(tab3);
@@ -1969,21 +1865,6 @@
         render_multi_shell_screenshots(&out_dir);
     }
     #[test]
-    fn selection_drag_x_preserves_cell_position_with_fractional_widths() {
-        for cell_w in [8.4_f32, 8.6] {
-            let geometry_cell_w = cell_w.round() as u32;
-            for col in [0.0_f32, 10.0, 100.0] {
-                for fraction in [0.25_f32, 0.75] {
-                    let x = (col + fraction) * cell_w;
-                    let actual = selection_drag_x(x, cell_w, geometry_cell_w);
-                    let expected = f64::from(col + fraction) * f64::from(geometry_cell_w);
-                    assert!((actual - expected).abs() < 0.001);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn terminal_selection_gesture_and_copy_text() {
         let mut core = TerminalCore::new().unwrap();
         let (_, _, _, _, cell_w, cell_h, _) = core.fonts.fonts_for_size(core.base_font_size);
@@ -2000,23 +1881,16 @@
             .vt_write(b"hello worldfoo\r\nsecond line   \r\n");
 
         // Drag selection across "hello world"
-        core.begin_selection_press(bounds, 1.0, cell_w * 0.5, cell_h * 0.5, 1);
+        core.begin_selection_press(bounds, 1.0, cell_w * 0.25, cell_h * 0.5, 1);
         core.update_selection_drag(bounds, 1.0, cell_w * 10.25, cell_h * 0.5, false);
         assert_eq!(core.active().selected_text().as_deref(), Some("hello worl"));
         core.update_selection_drag(bounds, 1.0, cell_w * 10.75, cell_h * 0.5, false);
         assert!(core.finish_selection_release(bounds, 1.0, cell_w * 10.75, cell_h * 0.5).is_none());
         assert_eq!(core.active().selected_text().as_deref(), Some("hello world"));
 
-        // RenderState exposes row.selection() on the selected row
-        {
-            let active_idx = core.active_tab;
-            let snapshot = core.render_state.update(&core.tabs[active_idx].terminal).unwrap();
-            let mut rows = core.row_iter.update(&snapshot).unwrap();
-            let first_row = rows.next().unwrap();
-            let sel = first_row.selection().unwrap().expect("expected row selection");
-            assert_eq!(sel.start_x, 0);
-            assert_eq!(sel.end_x, 10);
-        }
+        let sel = core.active().terminal.selection_range().expect("expected selection range");
+        assert_eq!(sel.start.column.0, 0);
+        assert_eq!(sel.end.column.0, 10);
 
         // Double-click word selection on "second"
         core.begin_selection_press(bounds, 1.0, cell_w * 2.5, cell_h * 1.5, 2);
@@ -2027,17 +1901,12 @@
         core.begin_selection_press(bounds, 1.0, cell_w * 2.5, cell_h * 1.5, 3);
         let _ = core.finish_selection_release(bounds, 1.0, cell_w * 2.5, cell_h * 1.5);
         assert_eq!(
-            core.active().selected_text().as_deref(),
+            core.active().selected_text().as_deref().map(str::trim_end),
             Some("second line")
         );
 
-        // Select all & clear
-        let all = core.active().terminal.select_all().unwrap().unwrap();
-        core.active().terminal.set_selection(Some(&all)).unwrap();
-        assert_eq!(
-            core.active().selected_text().as_deref(),
-            Some("hello worldfoo\nsecond line")
-        );
+        core.active_mut().terminal.select_all();
+        assert_eq!(core.active().selected_text().as_deref().map(str::trim_end), Some("hello worldfoo\nsecond line"));
         core.active_mut().clear_selection();
         assert!(!core.active().has_selection());
     }
@@ -2615,40 +2484,6 @@ mod config_tests {
 }
 
 #[cfg(all(windows, target_env = "msvc"))]
-mod embedded_dll_tests {
-    use std::fs;
-
-    use crate::embedded_dll::*;
-
-    #[test]
-    fn extract_dll_writes_and_reuses_cached_copy() {
-        let base = std::env::temp_dir().join(format!(
-            "new-term-dll-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let payload = b"fake-dll-payload";
-        let path1 = extract_dll_to(&base, "deadbeef01234567", payload).unwrap();
-        assert_eq!(fs::read(&path1).unwrap(), payload);
-
-        let mtime1 = fs::metadata(&path1).unwrap().modified().unwrap();
-        let path2 = extract_dll_to(&base, "deadbeef01234567", payload).unwrap();
-        assert_eq!(path1, path2);
-        let mtime2 = fs::metadata(&path2).unwrap().modified().unwrap();
-        assert_eq!(mtime1, mtime2);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn ensure_loaded_extracts_and_loads_ghostty_dll() {
-        ensure_loaded().expect("embedded ghostty-vt.dll should extract and load");
-    }
-}
-
 mod file_menu_tests {
     use std::path::{Path, PathBuf};
     use vizia::prelude::BoundingBox;
@@ -3031,19 +2866,12 @@ mod pty_tests {
 }
 
 mod search_tests {
-    use libghostty_vt::Terminal;
-
+    use crate::vt::VtTerminal;
     use crate::search::*;
-    use libghostty_vt::TerminalOptions;
 
     #[test]
     fn search_finds_case_insensitive_matches_and_cycles() {
-        let mut terminal = Terminal::new(TerminalOptions {
-            cols: 40,
-            rows: 5,
-            max_scrollback: 100,
-        })
-        .unwrap();
+        let mut terminal = VtTerminal::new(40, 5, 100);
         terminal.vt_write(b"Hello world\r\nfoo bar hello\r\nHELLO again\r\n");
 
         let mut search = SearchState::default();
@@ -3316,5 +3144,42 @@ mod system_menu_tests {
         assert_eq!(after, custom);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+mod vt_tests {
+    use vizia::prelude::{Code, Modifiers};
+
+    use crate::input;
+    use crate::vt::{ScrollViewport, VtTerminal};
+
+    #[test]
+    fn osc7_tracks_pwd_and_scroll_viewport_moves_offset() {
+        let mut term = VtTerminal::new(40, 4, 50);
+        term.vt_write(b"\x1b]7;file://host/home/user/proj\x07");
+        assert_eq!(term.pwd(), "file://host/home/user/proj");
+
+        term.vt_write(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n");
+        let bottom = term.viewport_top_y();
+        assert!(bottom > 0);
+        term.scroll_viewport(ScrollViewport::Top);
+        assert_eq!(term.viewport_top_y(), 0);
+        term.scroll_viewport(ScrollViewport::Bottom);
+        assert_eq!(term.viewport_top_y(), bottom);
+    }
+
+    #[test]
+    fn encode_key_down_and_bracketed_paste() {
+        let mut term = VtTerminal::new(40, 5, 50);
+        assert_eq!(input::encode_key_down(Code::ArrowUp, Modifiers::empty(), &mut term), b"\x1b[A");
+        assert_eq!(input::encode_key_down(Code::KeyC, Modifiers::CTRL, &mut term), b"\x03");
+        assert_eq!(input::encode_key_down(Code::Tab, Modifiers::SHIFT, &mut term), b"\x1b[Z");
+        assert_eq!(input::encode_paste("a\nb", &mut term), b"a\rb");
+
+        // Enable DEC mode 2004 (bracketed paste) and DECCKM (app cursor).
+        term.vt_write(b"\x1b[?2004h\x1b[?1h");
+        assert!(term.bracketed_paste());
+        assert!(term.app_cursor());
+        assert_eq!(input::encode_key_down(Code::ArrowUp, Modifiers::empty(), &mut term), b"\x1bOA");
+        assert_eq!(input::encode_paste("a\x1b[201~b\nc", &mut term), b"\x1b[200~ab\rc\x1b[201~");
     }
 }

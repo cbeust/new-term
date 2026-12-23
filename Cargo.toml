@@ -1,12 +1,12 @@
 [package]
 name = "NewTerm"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
-description = "A modern, keyboard-first terminal emulator powered by libghostty-vt and Vizia"
+description = "A modern, keyboard-first terminal emulator powered by alacritty_terminal and Vizia"
 license = "MIT"
 repository = "https://github.com/cbeust/new-term"
 readme = "README.md"
-keywords = ["terminal", "emulator", "ghostty", "vizia", "pty"]
+keywords = ["terminal", "emulator", "alacritty", "vizia", "pty"]
 categories = ["command-line-utilities", "gui"]
 exclude = ["docs/screenshots/*", "copy-to-public.sh", ".idea/*", ".github/*", "justfile"]
 
@@ -15,19 +15,15 @@ name = "NewTerm"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = "0.26"
 anyhow = "1"
 dirs = "7"
-libghostty-vt = "0.2.2"
 portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 vizia = "0.4.0"
-
-[target.'cfg(windows)'.dependencies]
-libghostty-vt = { version = "0.2.2", features = ["link-dynamic"] }
-libghostty-vt-sys = { version = "0.2.2", features = ["link-dynamic"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
