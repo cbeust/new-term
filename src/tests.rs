@@ -2860,6 +2860,46 @@ mod pty_tests {
 
     use crate::pty::*;
 
+    #[cfg(windows)]
+    fn read_with_retry(
+        mut read: impl FnMut() -> std::io::Result<Vec<u8>>,
+    ) -> std::io::Result<Vec<u8>> {
+        for _ in 0..1000 {
+            match read() {
+                // A file being replaced can briefly be inaccessible on Windows.
+                Err(err) if err.raw_os_error() == Some(5) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+        read()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rcfile_read_retries_only_access_denied() {
+        let mut attempts = 0;
+        let result = read_with_retry(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(std::io::Error::from_raw_os_error(5))
+            } else {
+                Ok(b"complete".to_vec())
+            }
+        });
+        assert_eq!(result.unwrap(), b"complete");
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let result = read_with_retry(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(2))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(attempts, 1);
+    }
+
     #[test]
     fn concurrent_rcfile_writes_never_expose_partial_contents() {
         let dir = std::env::temp_dir().join(format!("newterm-rcfile-test-{}", std::process::id()));
@@ -2875,7 +2915,11 @@ mod pty_tests {
                 scope.spawn(move || {
                     for _ in 0..100 {
                         write_rcfile_atomically(path, contents).unwrap();
-                        assert_eq!(std::fs::read(path).unwrap(), *contents);
+                        #[cfg(windows)]
+                        let read = read_with_retry(|| std::fs::read(path)).unwrap();
+                        #[cfg(not(windows))]
+                        let read = std::fs::read(path).unwrap();
+                        assert_eq!(read, *contents);
                     }
                 });
             }
