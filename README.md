@@ -1,10 +1,10 @@
 # NewTerm
 
+![NewTerm multi-shell TUI chooser](docs/screenshots/shell-picker.png)
+
 A modern, keyboard-first terminal emulator written in Rust, powered by [`alacritty_terminal`](https://crates.io/crates/alacritty_terminal), [`portable-pty`](https://crates.io/crates/portable-pty), [`vizia`](https://crates.io/crates/vizia), and [`ratatui`](https://crates.io/crates/ratatui).
 
 `NewTerm` separates command entry from terminal output with a sticky bottom input bar, organizes output into visually distinct command blocks, supports multiple shells (e.g. bash and PowerShell) with per-tab icons and themes, and overlays Ratatui-rendered text-mode popups for smart Tab completion, interactive command history, and multi-shell tab selection.
-
-![NewTerm multi-shell TUI chooser](docs/screenshots/shell-picker.png)
 
 ---
 
