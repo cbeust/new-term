@@ -1,6 +1,6 @@
 [package]
 name = "NewTerm"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "A modern, keyboard-first terminal emulator powered by alacritty_terminal and Vizia"
 license = "MIT"
